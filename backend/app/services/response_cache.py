@@ -11,7 +11,7 @@ from app.services.rag_context import serialize_chat_context
 
 logger = logging.getLogger(__name__)
 
-_CACHE_PREFIX = "legal_ai:chat_response:citation-v7:"
+_CACHE_PREFIX = "legal_ai:chat_response:citation-v8:"
 _WHITESPACE_RE = re.compile(r"\s+")
 
 
@@ -32,7 +32,11 @@ def build_cache_key(
     payload = "\n".join(
         [
             settings.LLM_PROVIDER,
-            settings.CLOUDRU_MODEL if settings.LLM_PROVIDER == "cloudru" else settings.GIGACHAT_MODEL,
+            (
+                settings.CLOUDRU_MODEL
+                if settings.LLM_PROVIDER == "cloudru"
+                else settings.GIGACHAT_MODEL
+            ),
             normalized_query,
             context_blob,
             history_tail,

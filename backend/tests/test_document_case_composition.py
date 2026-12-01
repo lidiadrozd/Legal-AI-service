@@ -199,6 +199,8 @@ async def test_sequential_intake_reaches_ready_and_skips_facts_already_supplied(
         'monthly_amount':'20000 рублей в месяц','maintenance_calculation':'Общие расходы на ребёнка — 40000 рублей в месяц.',
         'start':'С настоящего времени','copy_notice':'Нет','attachments':'свидетельство о рождении, справка о проживании ребёнка',
         'date':'27.10.2026','signature':'подпишу сам'}
+    # Rich answers may also be inspected for facts outside the active field.
+    # Keep the offline behaviour contract, not the old no-extraction policy.
     offline=AsyncMock(side_effect=RuntimeError('Supplemental extraction unavailable'))
     monkeypatch.setattr('app.services.document_workflow.get_gigachat_client',offline)
     seen=[]

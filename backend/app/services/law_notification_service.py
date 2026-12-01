@@ -173,7 +173,6 @@ def _format_article_change_message(
 
 
 def _fingerprint(change, reference, context):
-
     payload = {
         "change": [
             change.change_title,
@@ -225,7 +224,6 @@ async def _store_assessment(
     result,
     fingerprint,
 ):
-
     values = dict(
         change_id=change_id,
         reference_id=reference_id,
@@ -239,7 +237,6 @@ async def _store_assessment(
         input_fingerprint=fingerprint,
         checked_at=datetime.now(timezone.utc),
     )
-
     if db.bind.dialect.name == "postgresql":
         from sqlalchemy.dialects.postgresql import insert
     else:

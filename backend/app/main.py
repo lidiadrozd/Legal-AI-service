@@ -47,7 +47,7 @@ async def lifespan(app: FastAPI):
     # ✅ Проверка конфигурации
     print("🚀 Starting Legal AI Service...")
     print(f"📊 Config: {settings.APP_NAME} v{settings.VERSION}")
-    print(f"🔑 GigaChat: {'✅ Ready' if settings.llm_ready else '❌ Setup .env'}")
+    print(f"🔑 LLM ({settings.LLM_PROVIDER}): {'✅ Ready' if settings.llm_ready else '❌ Setup .env'}")
     print(f"📈 Celery: {'✅ Redis ready' if settings.CELERY_BROKER_URL else '❌ Redis'}")
     print(f"🧠 pgvector: {'✅ Enabled' if getattr(settings, 'ENABLE_PGVECTOR', False) else '❌ Disabled'}")
     
@@ -149,6 +149,7 @@ async def config_info(request: Request):
         "debug": settings.DEBUG,
         "environment": getattr(settings, 'ENVIRONMENT', 'dev'),
         "gigachat_ready": settings.llm_ready,
+        "llm_provider": settings.LLM_PROVIDER,
         "celery_ready": bool(settings.CELERY_BROKER_URL),
         "pgvector": getattr(settings, 'ENABLE_PGVECTOR', False),
         "docs": f"{request.url.path}../docs"

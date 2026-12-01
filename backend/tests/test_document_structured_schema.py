@@ -84,8 +84,8 @@ async def test_restoration_branch_controls_next_question_and_rendering(answer, e
     assert ('restoration_estimate' in pending) == (expected != 'восстановлено')
     assert len(state['last_questions']) == 1
     rendered = render_scenario(SCENARIOS[state['scenario']], state['fields'], state['text_package'])
-    assert ('[выполненный ремонт и расходы]' in rendered) == (expected != 'не восстановлено')
-    assert ('[предстоящие восстановительные расходы]' in rendered) == (expected != 'восстановлено')
+    assert ('[ДАННЫЕ ОТСУТСТВУЮТ: выполненный ремонт и расходы]' in rendered) == (expected != 'не восстановлено')
+    assert ('[ДАННЫЕ ОТСУТСТВУЮТ: предстоящие восстановительные расходы]' in rendered) == (expected != 'восстановлено')
 
 
 @pytest.mark.asyncio
@@ -198,7 +198,7 @@ def test_docx_has_real_paragraphs_and_only_selected_branches():
     assert 'НЕАКТИВНЫЙ' not in text and 'Стиральной Машиной' not in text
     assert 'возмещение имущественного ущерба от залива квартиры в размере 145 000 рублей.' in text
     assert 'Размер возмещения материального ущерба, заявленного ко взысканию:' not in text
-    assert '[право истца на квартиру и подтверждение]' in text and 'Выполненные работы' not in text
+    assert '[ДАННЫЕ ОТСУТСТВУЮТ: право истца на квартиру и подтверждение]' in text and 'Выполненные работы' not in text
     assert doc.sections[0].page_width.cm == pytest.approx(21, abs=.01)
 
 
@@ -231,7 +231,7 @@ async def test_flood_export_is_persisted_downloadable_and_marked_as_incomplete_d
     assert downloaded.status_code == 200
     doc = Document(BytesIO(downloaded.content))
     text = '\n'.join(p.text for p in doc.paragraphs)
-    assert '[право истца на квартиру и подтверждение]' in text and '[суд и адрес]' in text
+    assert '[ДАННЫЕ ОТСУТСТВУЮТ: право истца на квартиру и подтверждение]' in text and '[ДАННЫЕ ОТСУТСТВУЮТ: суд и адрес]' in text
     assert 'Квартира № 16 В Том Же Доме' not in text
     stored = (await db_session.execute(select(StoredDocument).where(StoredDocument.id == doc_id))).scalar_one()
     report = stored.generation_meta['readiness']
