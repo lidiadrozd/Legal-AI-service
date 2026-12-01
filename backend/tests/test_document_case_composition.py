@@ -201,7 +201,7 @@ async def test_sequential_intake_reaches_ready_and_skips_facts_already_supplied(
         'date':'27.10.2026','signature':'подпишу сам'}
     # Rich answers may also be inspected for facts outside the active field.
     # Keep the offline behaviour contract, not the old no-extraction policy.
-    offline=AsyncMock(side_effect=RuntimeError('offline'))
+    offline=AsyncMock(side_effect=RuntimeError('Supplemental extraction unavailable'))
     monkeypatch.setattr('app.services.document_workflow.get_gigachat_client',offline)
     seen=[]
     for _ in range(40):
@@ -218,6 +218,7 @@ async def test_sequential_intake_reaches_ready_and_skips_facts_already_supplied(
     else:assert not set(seen)&{'parentage','living','existing_support','payment','requests','pretrial','claim_price','indexation'}
     text,_=artifact(state)
     assert 'Я добавила' not in text and 'Source_text' not in text
+    assert not state.get('provider_failure')
 
 
 @pytest.mark.asyncio

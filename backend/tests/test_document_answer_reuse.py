@@ -44,9 +44,7 @@ def test_editor_field_name_is_not_an_extra_document_sentence():
 
 @pytest.mark.asyncio
 async def test_service_claim_reuses_initial_amount_advance_and_known_deadline(monkeypatch):
-    # Supplemental multi-field extraction may run, but provider failure must
-    # not prevent the deterministic collectors from preserving these facts.
-    provider=AsyncMock(side_effect=RuntimeError('offline'))
+    provider=AsyncMock(side_effect=RuntimeError('Supplemental extraction unavailable'))
     monkeypatch.setattr('app.services.document_workflow.get_gigachat_client',provider)
     request='Нужен иск: я разработал сайт для заказчика, он принял работу, но не выплатил оставшиеся 60 тысяч рублей.'
     state=new_state(request)
@@ -86,17 +84,35 @@ async def test_service_claim_reuses_initial_amount_advance_and_known_deadline(mo
     # than advertise readiness or ask the user to repeat a monetary answer.
     from app.services.document_schema import formula_export_issues
     from app.services.document_workflow import pending_fields
+
     assert state['phase']=='collecting'
     assert state['last_questions']==[] and not pending_fields(state)
     assert state['question_origin']=='calculation_review'
-    duty=next(rule for rule in state['calculation_plan']['rules'] if rule['id']=='state_duty')
+
+    duty=next(
+        rule
+        for rule in state['calculation_plan']['rules']
+        if rule['id']=='state_duty'
+    )
+
     assert duty['status']=='review_required'
     assert duty['system_action']=='review_state_duty_policy'
     assert duty['question'] is None and duty['missing']==[]
-    assert duty['review_reason'] in answer and 'предпринимательского спора' in answer
+    assert duty['review_reason'] in answer
+    assert 'предпринимательского спора' in answer
+
     blockers=formula_export_issues(state)
-    assert any(issue['code']=='pending_calculation_plan' for issue in blockers)
-    assert any(duty['review_reason'] in issue['question'] for issue in blockers)
+
+    assert any(
+        issue['code']=='pending_calculation_plan'
+        for issue in blockers
+    )
+    assert any(
+        duty['review_reason'] in issue['question']
+        for issue in blockers
+    )
+
+    assert state['fields']['signature']['value'] == state['fields']['sender']['value']
     assert state['fields']['court']['status']=='unknown'
     assert state['fields']['facts']['status']=='not_applicable'
     assert Decimal(state['fields']['amount']['value'])==60000

@@ -32,7 +32,11 @@ def build_cache_key(
     payload = "\n".join(
         [
             settings.LLM_PROVIDER,
-            settings.llm_model,
+            (
+                settings.CLOUDRU_MODEL
+                if settings.LLM_PROVIDER == "cloudru"
+                else settings.GIGACHAT_MODEL
+            ),
             normalized_query,
             context_blob,
             history_tail,
