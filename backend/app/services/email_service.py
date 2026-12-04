@@ -4,6 +4,9 @@ import logging
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from html import escape
+from email.mime.application import MIMEApplication
+from pathlib import Path
+from email.header import Header
 
 import aiosmtplib
 
@@ -65,3 +68,61 @@ async def send_reset_password_email(to_email: str, reset_url: str) -> None:
         timeout=settings.SMTP_TIMEOUT,
     )
     logger.info("Reset password email sent to %s", to_email)
+async def send_document_email(
+    to_email: str,
+    document_title: str,
+    file_path: str,
+) -> None:
+    path = Path(file_path)
+
+    if not path.is_file():
+        raise FileNotFoundError(f"Document not found: {file_path}")
+
+    if not all((settings.SMTP_HOST, settings.SMTP_USER, settings.SMTP_PASSWORD)):
+        raise RuntimeError("SMTP settings must be configured")
+
+    use_tls = settings.SMTP_USE_TLS
+    if use_tls is None:
+        use_tls = settings.SMTP_PORT == 465
+
+    message = MIMEMultipart("mixed")
+    message["Subject"] = Header(
+        f"Документ: {document_title}", "utf-8"
+    )
+    message["From"] = settings.SMTP_FROM or settings.SMTP_USER
+    message["To"] = to_email
+
+    message.attach(
+        MIMEText(
+            f"Здравствуйте!\n\n"
+            f"Во вложении находится документ: {document_title}",
+            "plain",
+            "utf-8",
+        )
+    )
+
+    with path.open("rb") as file:
+        attachment = MIMEApplication(
+            file.read(),
+            _subtype="octet-stream",
+        )
+
+    attachment.add_header(
+        "Content-Disposition",
+        "attachment",
+        filename=("utf-8", "", path.name),
+    )
+    message.attach(attachment)
+
+    await aiosmtplib.send(
+        message,
+        hostname=settings.SMTP_HOST,
+        port=settings.SMTP_PORT,
+        username=settings.SMTP_USER,
+        password=settings.SMTP_PASSWORD,
+        use_tls=use_tls,
+        start_tls=not use_tls,
+        timeout=settings.SMTP_TIMEOUT,
+    )
+
+    logger.info("Document email sent successfully")
