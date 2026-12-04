@@ -11,6 +11,8 @@ from .chat_law_reference import ChatLawReference, LawChangeNorm
 from .law_reference_assessment import LawReferenceAssessment, LawChangeDelivery
 
 from .law_monitor_state import LawMonitorState
+from .document import Document
+from .document_email_delivery import DocumentEmailDelivery
 
 __all__ = [
     "LawMonitorState",
@@ -30,5 +32,7 @@ __all__ = [
     "LawChangeNorm",
     "LawReferenceAssessment",
     "LawChangeDelivery",
+    "Document",
+    "DocumentEmailDelivery",
 ]
 
