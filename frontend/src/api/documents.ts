@@ -141,7 +141,25 @@ export const documentsApi = {
     URL.revokeObjectURL(url);
   },
 
+  sendEmail: async (
+    documentId: string,
+    recipientEmail: string
+  ): Promise<{
+    delivery_id: number;
+    document_id: string;
+    recipient_email: string;
+    status: string;
+    message: string;
+  }> => {
+    const response = await apiClient.post(
+      `/documents/${documentId}/send-email`,
+      { recipient_email: recipientEmail }
+    );
+    return response.data;
+  },
+
   delete: async (id: string): Promise<void> => {
     await apiClient.delete(`/documents/${id}`);
   },
 };
+
