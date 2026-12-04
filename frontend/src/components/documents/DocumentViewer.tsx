@@ -1,5 +1,6 @@
+import { useState } from 'react';
 import styled from 'styled-components';
-import { Download, X, FileText } from 'lucide-react';
+import { Download, X, FileText, Mail } from 'lucide-react';
 import { formatDateTime, formatFileSize } from '@/utils/formatDate';
 import { documentsApi } from '@/api/documents';
 import { useUIStore } from '@/store/uiStore';
@@ -114,6 +115,47 @@ const DownloadBtn = styled.button`
   transition: background var(--transition-fast);
   &:hover { background: var(--color-primary-hover); }
 `;
+const EmailSection = styled.div`
+  display: grid;
+  gap: 10px;
+  margin-top: 20px;
+`;
+
+const EmailInput = styled.input`
+  width: 100%;
+  height: 40px;
+  padding: 0 12px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-size: var(--font-size-sm);
+`;
+
+const SendEmailBtn = styled.button`
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px 16px;
+  background: var(--color-surface);
+  color: var(--color-text);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  cursor: pointer;
+
+  &:hover {
+    border-color: var(--color-primary);
+    color: var(--color-primary);
+  }
+
+  &:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
+`;
 
 interface Props {
   document: Document;
@@ -122,6 +164,37 @@ interface Props {
 
 export function DocumentViewer({ document: doc, onClose }: Props) {
   const addToast = useUIStore((s) => s.addToast);
+  const [recipientEmail, setRecipientEmail] = useState('');
+  const [isSending, setIsSending] = useState(false);
+
+  const handleSendEmail = async () => {
+    const email = recipientEmail.trim();
+
+    if (!email) {
+      addToast({ message: 'Введите email получателя', type: 'error' });
+      return;
+    }
+
+    try {
+      setIsSending(true);
+
+      const result = await documentsApi.sendEmail(doc.id, email);
+
+      addToast({
+        message: result.message || 'Документ принят в очередь на отправку',
+        type: 'success',
+      });
+
+      setRecipientEmail('');
+    } catch {
+      addToast({
+        message: 'Не удалось отправить документ на email',
+        type: 'error',
+      });
+    } finally {
+      setIsSending(false);
+    }
+  };
 
   const handleDownload = async () => {
     try {
@@ -131,37 +204,63 @@ export function DocumentViewer({ document: doc, onClose }: Props) {
     }
   };
 
-  return (
-    <Overlay onClick={onClose}>
-      <Modal onClick={(e) => e.stopPropagation()}>
-        <ModalHeader>
-          <HeaderIcon>
-            <FileText size={20} />
-          </HeaderIcon>
-          <HeaderInfo>
-            <ModalTitle>{doc.title}</ModalTitle>
-            <ModalMeta>
-              {formatDateTime(doc.created_at)}
-              {doc.file_size ? ` · ${formatFileSize(doc.file_size)}` : ''}
-            </ModalMeta>
-          </HeaderInfo>
-          <CloseBtn onClick={onClose}>
-            <X size={18} />
-          </CloseBtn>
-        </ModalHeader>
-        <ModalBody>
-          <PlaceholderText>
-            Предпросмотр документа недоступен в браузере.<br />
-            Скачайте файл для просмотра содержимого.
-          </PlaceholderText>
-        </ModalBody>
-        <ModalFooter>
-          <DownloadBtn onClick={handleDownload}>
-            <Download size={16} />
-            Скачать документ
-          </DownloadBtn>
-        </ModalFooter>
-      </Modal>
+ return (
+  <Overlay onClick={onClose}>
+    <Modal onClick={(e) => e.stopPropagation()}>
+      <ModalHeader>
+        <HeaderIcon>
+          <FileText size={20} />
+        </HeaderIcon>
+
+        <HeaderInfo>
+          <ModalTitle>{doc.title}</ModalTitle>
+          <ModalMeta>
+            {formatDateTime(doc.created_at)}
+            {doc.file_size ? ` · ${formatFileSize(doc.file_size)}` : ''}
+          </ModalMeta>
+        </HeaderInfo>
+
+        <CloseBtn onClick={onClose}>
+          <X size={18} />
+        </CloseBtn>
+      </ModalHeader>
+
+      <ModalBody>
+        <PlaceholderText>
+          Предпросмотр документа недоступен в браузере.<br />
+          Скачайте файл для просмотра содержимого.
+        </PlaceholderText>
+
+        {doc.type === 'generated' && (
+          <EmailSection>
+            <EmailInput
+              type="email"
+              value={recipientEmail}
+              onChange={(e) => setRecipientEmail(e.target.value)}
+              placeholder="Введите email получателя"
+              aria-label="Email получателя"
+              maxLength={320}
+            />
+
+            <SendEmailBtn
+              type="button"
+              onClick={handleSendEmail}
+              disabled={isSending || !recipientEmail.trim()}
+            >
+              <Mail size={16} />
+              {isSending ? 'Отправка...' : 'Отправить на email'}
+            </SendEmailBtn>
+          </EmailSection>
+        )}
+      </ModalBody>
+
+      <ModalFooter>
+        <DownloadBtn onClick={handleDownload}>
+          <Download size={16} />
+          Скачать документ
+        </DownloadBtn>
+      </ModalFooter>
+    </Modal>
     </Overlay>
   );
 }
