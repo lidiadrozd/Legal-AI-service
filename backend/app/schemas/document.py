@@ -89,3 +89,21 @@ class DocumentTemplateOut(BaseModel):
     title: str
     description: str
     fields: list[DocumentTemplateFieldOut]
+
+
+class SendDocumentEmailRequest(BaseModel):
+    recipient_email: str = Field(
+        ...,
+        min_length=5,
+        max_length=320,
+        pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$",
+    )
+
+
+class SendDocumentEmailResponse(BaseModel):
+    delivery_id: int
+    document_id: str
+    recipient_email: str
+    status: str
+    message: str
+
