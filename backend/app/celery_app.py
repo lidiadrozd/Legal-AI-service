@@ -10,6 +10,11 @@ from app.core.config import settings
 from app.db.session import AsyncSessionLocal, engine
 from app.services.law_change_monitor import monitor_sources
 from app.services.law_notification_service import dispatch_law_change_notifications
+from datetime import datetime, timezone
+
+from app.models.document import Document
+from app.models.document_email_delivery import DocumentEmailDelivery
+from app.services.email_service import send_document_email
 
 logger = logging.getLogger(__name__)
 
@@ -87,7 +92,72 @@ def send_notifications():
     created_count = run_async_task(_send())
     logger.info("Law change notifications created: %s", created_count)
 
+@celery_app.task(bind=True)
+def send_document_email_task(self, delivery_id: int):
+    """Отправка сгенерированного документа на указанный email."""
 
+    async def _send():
+        async with AsyncSessionLocal() as db:
+            delivery = await db.get(DocumentEmailDelivery, delivery_id)
+
+            if delivery is None:
+                logger.error("Email delivery not found: %s", delivery_id)
+                return
+
+            if delivery.status != "pending":
+                logger.info(
+                    "Email delivery skipped: id=%s status=%s",
+                    delivery_id,
+                    delivery.status,
+                )
+                return
+
+            delivery.status = "sending"
+            await db.commit()
+
+            try:
+                document = await db.get(Document, delivery.document_id)
+
+                if document is None or document.type != "generated":
+                    raise ValueError("Generated document not found")
+
+                if not document.file_path:
+                    raise FileNotFoundError("Document file path is missing")
+
+                await send_document_email(
+                    to_email=delivery.recipient_email,
+                    document_title=document.title,
+                    file_path=document.file_path,
+                )
+
+                delivery.status = "sent"
+                delivery.sent_at = datetime.now(timezone.utc)
+                delivery.error_message = None
+
+            except Exception as exc:
+                logger.exception(
+                    "Document email failed: delivery_id=%s",
+                    delivery_id,
+                )
+                delivery.status = "failed"
+                delivery.error_message = str(exc)[:1000]
+
+            await db.commit()
+
+    try:
+        run_async_task(_send())
+    except Exception as exc:
+        logger.exception(
+            "Document email task failed: delivery_id=%s",
+            delivery_id,
+        )
+        self.update_state(
+            state="FAILURE",
+            meta={"exc": str(exc)},
+        )
+        raise
+
+    
 celery_app.conf.beat_schedule = {
     "retry-failed-law-sources": {
         "task": "app.celery_app.retry_law_monitoring",
