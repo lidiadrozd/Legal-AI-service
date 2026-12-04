@@ -25,26 +25,44 @@ W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
 NS = {'w': W}
 
 
-def _asset(relative, digest):
+def _asset(relative, digest, *, normalize_line_endings=False):
     path = (ASSET_ROOT / relative).resolve()
     if not path.is_relative_to(ASSET_ROOT.resolve()) or not path.is_file():
         raise ValueError('Missing or invalid DOCX template asset')
+
     data = path.read_bytes()
-    if sha256(data).hexdigest() != digest:
+    hash_data = data
+
+    if normalize_line_endings:
+        hash_data = data.replace(b'\r\n', b'\n').replace(b'\n', b'\r\n')
+
+    if sha256(hash_data).hexdigest() != digest:
         raise ValueError('DOCX template asset checksum mismatch')
+
     return data
 
 
 def load_docx_asset(package, scenario):
     asset = package['docx_asset']
     original = _asset(asset['template'], asset['template_sha256'])
-    schema = json.loads(_asset(asset['schema'], asset['schema_sha256']))
+
+    schema = json.loads(
+        _asset(
+            asset['schema'],
+            asset['schema_sha256'],
+            normalize_line_endings=True,
+        )
+    )
+
     if schema['scenario'] != scenario.key or schema['version'] != package['version']:
         raise ValueError('DOCX template does not match selected scenario/version')
+
     if schema.get('blocks_sha256') and schema['blocks_sha256'] != sha256(json.dumps(package['blocks'],ensure_ascii=False,sort_keys=True).encode()).hexdigest():
         raise ValueError('DOCX asset and declarative form content differ')
+
     if set(schema['fields']) - {f.key for f in scenario.fields}:
         raise ValueError('Unknown DOCX field')
+
     return original, schema
 
 
@@ -334,3 +352,4 @@ def docx_to_pdf(payload, *, executable=None):
         if not result.is_file() or not result.read_bytes().startswith(b'%PDF-'):
             raise RuntimeError('Конвертер не создал PDF из DOCX.')
         return result.read_bytes()
+
