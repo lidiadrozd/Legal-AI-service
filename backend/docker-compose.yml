@@ -22,7 +22,7 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     ports:
-      - "5432:5432"
+      - "5433:5432"
     networks:
       - legal_ai_network
     healthcheck:
@@ -99,6 +99,7 @@ services:
       - ./app:/app/app
       - ./certs:/app/certs:ro
       - ./rag_docs:/app/rag_docs
+      - ./storage/documents:/app/storage/documents
     networks:
       - legal_ai_network
     depends_on:
@@ -206,6 +207,10 @@ volumes:
   postgres_data:
   redis_data:
   traefik_letsencrypt:
+
+networks:
+  legal_ai_network:
+    driver: bridge
 
 networks:
   legal_ai_network:

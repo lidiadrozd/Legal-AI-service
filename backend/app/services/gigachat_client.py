@@ -31,7 +31,6 @@ _CHAT_URL = "https://api.giga.chat/v1/chat/completions"
 _CLOUDRU_HOST = "foundation-models.api.cloud.ru"
 _CLOUDRU_CHAT_PATH = "/v1/chat/completions"
 _FALLBACK_PROXY_CONNECT_ATTEMPTS = 4
-
 # Запас времени перед истечением токена, чтобы не использовать
 # токен на границе срока действия.
 _TOKEN_REFRESH_MARGIN_SECONDS = 60
@@ -467,12 +466,12 @@ class CloudRuClient(GigaChatAutoToken):
             self._http_client = httpx.AsyncClient(
                 timeout=httpx.Timeout(120.0, connect=15.0),
                 limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
-                # Cloud.ru is direct by default.  A workstation/VPN proxy is a
+                # Cloud.ru is direct by default. A workstation/VPN proxy is a
                 # last-resort connect fallback, never a hard dependency.
                 proxy=None,
                 trust_env=False,
                 # Cloud.ru is reached through the same Russian trust chain as
-                # GigaChat on this workstation.  Reuse the project's CA
+                # GigaChat on this workstation. Reuse the project's CA
                 # context instead of falling back to the host certifi bundle.
                 verify=build_gigachat_ssl_context(),
             )
@@ -555,7 +554,6 @@ class CloudRuClient(GigaChatAutoToken):
                 messages[0]["content"] += "\n" + instruction
             else:
                 messages.insert(0, {"role": "system", "content": instruction})
-
         result = await super().chat_completion(
             messages,
             model=settings.CLOUDRU_MODEL,
@@ -570,7 +568,6 @@ class CloudRuClient(GigaChatAutoToken):
             if not isinstance(parsed, dict):
                 raise RuntimeError("Cloud.ru вернул JSON, не являющийся объектом.")
         return result
-
 
 _gigachat_client: GigaChatAutoToken | None = None
 _client_init_lock = asyncio.Lock()

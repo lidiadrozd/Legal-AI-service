@@ -9,11 +9,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
+from app.celery_app import send_document_email_task
 from app.core.config import settings
 from app.db.session import get_db
 from app.models.chat import ChatSession, Message
 from app.models.court_filing import CourtFiling
 from app.models.document import Document
+from app.models.document_email_delivery import DocumentEmailDelivery
 from app.models.user import User
 from app.schemas.document import (
     DocumentOut,
@@ -25,6 +27,8 @@ from app.schemas.document import (
     SuggestDocumentFieldsRequest,
     SuggestDocumentFieldsResponse,
     UploadDocumentResponse,
+    SendDocumentEmailRequest,
+    SendDocumentEmailResponse,
 )
 from app.services.document_ai_generator import generate_ai_document_text
 from app.services.document_field_context import merge_user_over_suggested, suggest_fields_for_template
@@ -479,20 +483,59 @@ def _sanitize_filename(filename: str) -> str:
     return cleaned or "document.txt"
 
 
-async def _chat_context_text(db: AsyncSession, *, user_id: int, chat_id: int, user_only: bool = False) -> str:
+
+async def _chat_context_messages(
+    db: AsyncSession, *, user_id: int, chat_id: int, limit: int | None = None,
+) -> list[dict[str, str]]:
     chat_r = await db.execute(
-        select(ChatSession).where(ChatSession.id == chat_id, ChatSession.user_id == user_id)
+        select(ChatSession).where(
+            ChatSession.id == chat_id,
+            ChatSession.user_id == user_id,
+        )
     )
     if chat_r.scalar_one_or_none() is None:
         raise HTTPException(status_code=404, detail="Chat not found")
-    msg_r = await db.execute(
-        select(Message).where(Message.chat_id == chat_id).order_by(Message.created_at.asc(), Message.id.asc())
+
+    query = (
+        select(Message)
+        .where(
+            Message.chat_id == chat_id,
+            Message.role.in_(("user", "assistant")),
+        )
+        .order_by(Message.created_at.desc(), Message.id.desc())
     )
-    lines: list[str] = []
-    for msg in msg_r.scalars():
-        if not user_only or msg.role == 'user':
-            lines.append(f"{msg.role}: {msg.content}")
-    return "\n".join(lines)
+
+    if limit is not None:
+        query = query.limit(limit)
+
+    msg_r = await db.execute(query)
+
+    return [
+        {"role": msg.role, "content": msg.content}
+        for msg in reversed(msg_r.scalars().all())
+        if msg.content.strip()
+    ]
+
+
+async def _chat_context_text(
+    db: AsyncSession, *, user_id: int, chat_id: int, user_only: bool = False,
+) -> str:
+    messages = await _chat_context_messages(
+        db, user_id=user_id, chat_id=chat_id
+    )
+
+    if user_only:
+        messages = [
+            msg for msg in messages
+            if msg["role"] == "user"
+        ]
+
+    return "\n".join(
+        f"{msg['role']}: {msg['content']}"
+        for msg in messages
+    )
+
+   
 
 
 async def _filing_fields_map(db: AsyncSession, *, user_id: int, court_filing_id: int) -> dict[str, str]:
@@ -638,14 +681,16 @@ async def generate_ai_document(
     db: AsyncSession = Depends(get_db),
 ):
     """Сгенерировать документ по текстовому запросу пользователя (GigaChat)."""
-    context_text = ""
+    chat_history = []
     if payload.chat_id is not None:
-        context_text = await _chat_context_text(db, user_id=current_user.id, chat_id=payload.chat_id)
+        chat_history = await _chat_context_messages(
+            db, user_id=current_user.id, chat_id=payload.chat_id, limit=20,
+        )
 
     try:
         doc_title, doc_body = await generate_ai_document_text(
             payload.prompt,
-            context_text=context_text,
+            chat_history=chat_history,
             document_type_hint=payload.document_type,
             title_hint=payload.title,
         )
@@ -917,6 +962,97 @@ async def delete_document(
         file_path = Path(document.file_path)
         if file_path.exists():
             file_path.unlink()
+
+    await db.delete(document)
+    await db.commit()
+
+@router.post(
+    "/{document_id}/send-email",
+    response_model=SendDocumentEmailResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def send_generated_document_email(
+    document_id: str,
+    payload: SendDocumentEmailRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    result = await db.execute(
+        select(Document).where(
+            Document.id == document_id,
+            Document.user_id == current_user.id,
+        )
+    )
+    document = result.scalar_one_or_none()
+
+    if document is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+
+    if document.type != "generated":
+        raise HTTPException(
+            status_code=422,
+            detail="Можно отправлять только сгенерированные документы",
+        )
+
+    if not document.file_path or not Path(document.file_path).is_file():
+        raise HTTPException(
+            status_code=404,
+            detail="Файл документа не найден",
+        )
+
+    delivery = DocumentEmailDelivery(
+        document_id=document.id,
+        sender_id=current_user.id,
+        recipient_email=payload.recipient_email,
+        status="pending",
+    )
+    db.add(delivery)
+
+    try:
+        await db.commit()
+        await db.refresh(delivery)
+    except Exception as exc:
+        await db.rollback()
+        logger.exception("Failed to create document email delivery")
+        raise HTTPException(
+            status_code=500,
+            detail="Не удалось создать запрос на отправку",
+        ) from exc
+
+    try:
+        send_document_email_task.delay(delivery.id)
+    except Exception as exc:
+        logger.exception(
+            "Failed to enqueue document email: delivery_id=%s",
+            delivery.id,
+        )
+        delivery.status = "failed"
+        delivery.error_message = str(exc)[:1000]
+
+        try:
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            logger.exception("Failed to update delivery status")
+
+        raise HTTPException(
+            status_code=503,
+            detail="Не удалось поставить отправку в очередь",
+        ) from exc
+
+    logger.info(
+        "Document email queued: delivery_id=%s document_id=%s",
+        delivery.id,
+        document.id,
+    )
+
+    return SendDocumentEmailResponse(
+        delivery_id=delivery.id,
+        document_id=document.id,
+        recipient_email=delivery.recipient_email,
+        status="pending",
+        message="Документ принят в очередь на отправку",
+    )    
 
     await db.delete(document)
     await db.commit()
