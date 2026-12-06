@@ -1,0 +1,248 @@
+{
+  "scenario": "pretense_tourism_refund",
+  "composition": "clause_document",
+  "intake_only_fields": [],
+  "field_formats": {
+    "sender": "requisite",
+    "sender_address": "auto",
+    "recipient": "requisite",
+    "recipient_address": "auto",
+    "agreement": "sentence",
+    "trip": "sentence",
+    "amount": "auto",
+    "payment_facts": "sentence",
+    "consumer_status": "phrase",
+    "cancellation": "sentence",
+    "alternative": "sentence",
+    "pretrial": "sentence",
+    "requests": "sentence",
+    "additional_claims": "sentence",
+    "response_term": "sentence",
+    "payment_details": "sentence",
+    "contacts": "sentence",
+    "attachments": "list",
+    "date": "auto",
+    "signature": "requisite"
+  },
+  "version": 1,
+  "schema_version": 1,
+  "coverage": "structured",
+  "source": "Самостоятельная предметная форма для претензии о возврате оплаты за отменённый туристский продукт",
+  "usage_basis": "Структура составлена по справочному материалу официального суда и нормативным источникам; конкретные основания возврата, сроки и суммы требуют проверки по договору и доказательствам.",
+  "review_status": "source_checked_draft",
+  "checked_at": "2026-12-06",
+  "reviewed_by": null,
+  "reviewed_at": null,
+  "layout": "letter",
+  "source_urls": [
+    "https://nnoblsud.ru/docs/forms/Obrazci-iskovih-zayavlenij-o-zashhite-prav-potrebitelya/zashita_prav_potreb_turist_uslugi.pdf",
+    "https://www.consultant.ru/document/cons_doc_LAW_305/"
+  ],
+  "limitations": [
+    "Документ является рабочим проектом и требует проверки юристом.",
+    "Основания расторжения, объём возврата и срок исполнения не предполагаются без подтверждения договором и перепиской.",
+    "Дополнительные убытки, проценты, неустойка и моральный вред включаются только при наличии отдельного основания и расчёта."
+  ],
+  "blocks": [
+    {
+      "text": "Туроператор или турагент: {{recipient}}\nАдрес: {{recipient_address}}",
+      "role": "addressee",
+      "when_field": null,
+      "when_status": null,
+      "when_value": null,
+      "when_values": null
+    },
+    {
+      "text": "Потребитель: {{sender}}\nАдрес: {{sender_address}}",
+      "role": "addressee",
+      "when_field": null,
+      "when_status": null,
+      "when_value": null,
+      "when_values": null
+    },
+    {
+      "text": "{{contacts}}",
+      "role": "addressee",
+      "when_field": "contacts",
+      "when_status": "filled",
+      "when_value": null,
+      "when_values": null
+    },
+    {
+      "text": "Претензия о возврате денег за отменённый туристский продукт",
+      "role": "title",
+      "when_field": null,
+      "when_status": null,
+      "when_value": null,
+      "when_values": null
+    },
+    {
+      "text": "Договор и туристский продукт",
+      "role": "heading",
+      "when_field": null,
+      "when_status": null,
+      "when_value": null,
+      "when_values": null
+    },
+    {
+      "text": "{{agreement}}",
+      "role": "body",
+      "when_field": null,
+      "when_status": null,
+      "when_value": null,
+      "when_values": null
+    },
+    {
+      "text": "{{trip}}",
+      "role": "body",
+      "when_field": null,
+      "when_status": null,
+      "when_value": null,
+      "when_values": null
+    },
+    {
+      "text": "Стоимость туристского продукта составляет {{amount}}.",
+      "role": "body",
+      "when_field": null,
+      "when_status": null,
+      "when_value": null,
+      "when_values": null
+    },
+    {
+      "text": "{{payment_facts}}",
+      "role": "body",
+      "when_field": null,
+      "when_status": null,
+      "when_value": null,
+      "when_values": null
+    },
+    {
+      "text": "Туристский продукт приобретён для {{consumer_status}}.",
+      "role": "body",
+      "when_field": null,
+      "when_status": null,
+      "when_value": null,
+      "when_values": null
+    },
+    {
+      "text": "Отмена поездки и отказ от договора",
+      "role": "heading",
+      "when_field": null,
+      "when_status": null,
+      "when_value": null,
+      "when_values": null
+    },
+    {
+      "text": "{{cancellation}}",
+      "role": "body",
+      "when_field": null,
+      "when_status": null,
+      "when_value": null,
+      "when_values": null
+    },
+    {
+      "text": "{{alternative}}",
+      "role": "body",
+      "when_field": "alternative",
+      "when_status": "filled",
+      "when_value": null,
+      "when_values": null
+    },
+    {
+      "text": "{{pretrial}}",
+      "role": "body",
+      "when_field": null,
+      "when_status": null,
+      "when_value": null,
+      "when_values": null
+    },
+    {
+      "text": "Правовое обоснование",
+      "role": "heading",
+      "when_field": null,
+      "when_status": null,
+      "when_value": null,
+      "when_values": null
+    },
+    {
+      "text": "Требование рассматривается с учётом законодательства о защите прав потребителей и законодательства о туристской деятельности. Конкретные основания возврата и последствия отмены поездки проверяются по договору, уведомлению компании и подтверждающим документам.",
+      "role": "body",
+      "when_field": null,
+      "when_status": null,
+      "when_value": null,
+      "when_values": null
+    },
+    {
+      "text": "На основании изложенного прошу",
+      "role": "heading",
+      "when_field": null,
+      "when_status": null,
+      "when_value": null,
+      "when_values": null
+    },
+    {
+      "text": "{{requests}}",
+      "role": "request",
+      "when_field": null,
+      "when_status": null,
+      "when_value": null,
+      "when_values": null
+    },
+    {
+      "text": "{{additional_claims}}",
+      "role": "body",
+      "when_field": "additional_claims",
+      "when_status": "filled",
+      "when_value": null,
+      "when_values": null
+    },
+    {
+      "text": "Срок исполнения требования: {{response_term}}.",
+      "role": "body",
+      "when_field": null,
+      "when_status": null,
+      "when_value": null,
+      "when_values": null
+    },
+    {
+      "text": "Способ возврата денежных средств: {{payment_details}}.",
+      "role": "body",
+      "when_field": null,
+      "when_status": null,
+      "when_value": null,
+      "when_values": null
+    },
+    {
+      "text": "Приложения",
+      "role": "heading",
+      "when_field": null,
+      "when_status": null,
+      "when_value": null,
+      "when_values": null
+    },
+    {
+      "text": "{{attachments}}",
+      "role": "attachments",
+      "when_field": null,
+      "when_status": null,
+      "when_value": null,
+      "when_values": null
+    },
+    {
+      "text": "Дата: {{date}}",
+      "role": "place_date",
+      "when_field": null,
+      "when_status": null,
+      "when_value": null,
+      "when_values": null
+    },
+    {
+      "text": "Подпись: __________________ / {{signature}} /",
+      "role": "signature",
+      "when_field": null,
+      "when_status": null,
+      "when_value": null,
+      "when_values": null
+    }
+  ]
+}

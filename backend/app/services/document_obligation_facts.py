@@ -121,6 +121,7 @@ def prepare_service_balance(state):
 
 
 def collect_obligation_turn(state,text,current,put):
+    from app.services.document_case_facts import DATE
     from app.services.document_scenarios import SCENARIOS
     from app.services.document_workflow import normalize_money
     specs={f.key:f for f in SCENARIOS[state['scenario']].fields}
@@ -145,7 +146,16 @@ def collect_obligation_turn(state,text,current,put):
             ledger[key]={'value':normalized,'evidence':evidence,'source':'user','field':current}
         return normalized
     # Require an explicit monetary role. A bare contract price is never debt.
-    debt=re.search(r'(?:задолженность|основной долг|(?:не\s+(?:выплатил\w*|оплатил\w*|вернул\w*)\s+(?:оставш\w*\s+)?)|(?:остаток\s+(?:долга\s+)?(?:составляет|—|:)))\s*(?:составляет\s*|в размере\s*|—\s*|:\s*)?('+SUM+r')',text,re.I)
+    debt=re.search(r'(?:задолженность|основн\w*\s+долг\w*|(?:не\s+(?:выплатил\w*|оплатил\w*|вернул\w*)\s+(?:оставш\w*\s+)?)|(?:остаток\s+(?:долга\s+)?(?:составляет|—|:)))\s*(?:составляет\s*|в размере\s*|—\s*|:\s*)?('+SUM+r')',text,re.I)
+    if not debt:
+        # In a demand the amount normally precedes the role: ``взыскать
+        # 200 000 рублей основного долга``.  It is a principal claim, not a
+        # second contract-price fact.
+        debt=re.search(r'('+SUM+r')\s*(?:руб(?:лей|ля|ль|\.)?\s+)?основн\w*\s+долг\w*',text,re.I)
+    if not debt:
+        # A direct request to recover/pay a stated debt is also sufficient
+        # when the word "основной" is omitted.
+        debt=re.search(r'(?:требую|прошу)\s+(?:взыскать|оплатить|уплатить)\s+('+SUM+r')\s*(?:руб(?:лей|ля|ль|\.)?\s+)?(?:задолженн\w*|долг\w*)',text,re.I)
     if not debt:
         # "Остаток 50 000 рублей должен был быть оплачен ..." is an
         # ordinary way to state outstanding principal.  It is not a contract
@@ -168,14 +178,28 @@ def collect_obligation_turn(state,text,current,put):
     if contract and current in {'agreement',None}:
         # Only the agreement reference is placed in the agreement slot.  The
         # same sentence can also describe work performed, and copying it into
-        # both slots is what produced duplicated document paragraphs.
-        reference=re.search(r'\bдоговор(?:у|а)?\s*(?:№\s*[\w/-]+)?\s*от\s+\d{1,2}\s+(?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)\s+\d{4}(?:\s*г(?:ода|\.))?',contract,re.I)
-        agreement=reference[0] if reference else contract
+        # both slots is what produced duplicated document paragraphs.  Dates
+        # are frequently written before «заключён договор», so normalize that
+        # shape into the same compact reference as the «договор ... от ...»
+        # shape without losing the stated number or date.
+        before_date=re.search(
+            r'\b(?P<day>'+DATE+r')\s+(?:заключ[её]н|подписан)\w*\s+'
+            r'(?P<reference>договор\w*(?:\s+(?:оказания\s+услуг|подряда|займа|найма))?\s*'
+            r'(?:№\s*[\w/-]+)?)', contract, re.I)
+        reference=re.search(
+            r'\b(?P<reference>договор(?:у|а)?\s*(?:оказания\s+услуг|подряда)?\s*'
+            r'(?:№\s*[\w/-]+)?)(?:\s+от\s+(?P<day>'+DATE+r'))?', contract, re.I)
+        if before_date:
+            agreement=before_date['reference']+' от '+before_date['day']
+        elif reference:
+            agreement=reference[0]
+        else:
+            agreement=contract
         agreement=re.sub(r'^договору\b','Договор',agreement,flags=re.I)
         save('agreement',agreement,reference[0] if reference else contract)
     performance=[]
     for clause in clauses:
-        performed=re.search(r'\b(?:я\s+)?(?:разработал\w*|выполнил\w*|оказал\w*)\s+.+?(?=\s+(?:по\s+договор\w*|на\s+основании)\b|[.!]|$)',clause,re.I)
+        performed=re.search(r'\b(?:(?:я|исполнитель|подрядчик)\s+)?(?:разработал\w*|выполнил\w*|оказал\w*)\s+.+?(?=\s+(?:по\s+договор\w*|на\s+основании)\b|(?<!\d)[.!]|$)',clause,re.I)
         accepted=re.search(r'\bакт\s+(?:подписан|при[её]мки)|\bработ\w*\s+принят',clause,re.I)
         if performed:performance.append(performed[0].strip())
         elif accepted:performance.append(clause)
@@ -183,9 +207,9 @@ def collect_obligation_turn(state,text,current,put):
         save('performance','. '.join(dict.fromkeys(x.rstrip('.') for x in performance)),text)
     due=next((x for x in clauses if re.search(r'(?:оплат\w*|оплач\w*|перечисл\w*|возврат\w*|верну\w*).*?\bдо\s+\d',x,re.I)),None)
     if due and 'due_date' in specs:
-        date_phrase=re.search(r'\bдо\s+\d{1,2}\s+(?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)(?:\s+\d{4}(?:\s*г(?:ода|\.))?)?',due,re.I)
+        date_phrase=re.search(r'\bдо\s+(?:'+DATE+r'|\d{1,2}\s+(?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)(?:\s+\d{4}(?:\s*г(?:ода|\.))?)?)',due,re.I)
         save('due_date',date_phrase[0] if date_phrase else due,date_phrase[0] if date_phrase else due)
-    violation=next((x for x in clauses if re.search(r'\b(?:деньги|оплата|плат[её]ж)\s+не\s+(?:поступ|оплач|перечисл)|\bне\s+(?:поступил|оплачен|перечислен)\w*',x,re.I)),None)
+    violation=next((x for x in clauses if re.search(r'\b(?:деньг\w*|оплат\w*|плат[её]ж\w*)\s+не\s+(?:поступ|оплач|перечисл|произв|вн[её]с|заплат)\w*|\bне\s+(?:поступил|оплачен|перечислен|произв|вн[её]с|заплат)\w*',x,re.I)),None)
     if violation and 'facts' in specs:
         sentence=re.search(r'(?:но\s+)?(?:деньги|оплата|плат[её]ж)\s+не\s+(?:поступ|оплач|перечисл)\w*',violation,re.I)
         save('facts',sentence[0] if sentence else violation,sentence[0] if sentence else violation)

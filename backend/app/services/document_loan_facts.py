@@ -251,6 +251,14 @@ def collect_loan_facts(state, text, current=None):
             state['fields'][key]['origin'] = 'literal_loan_fact'
         consumed.add(key)
 
+    def put_status(key, status, evidence):
+        """Store an explicit absence without turning it into document prose."""
+        if key not in available or state['fields'].get(key, {}).get('status') in {
+                'filled', 'unknown', 'not_applicable'}:
+            return
+        set_field(state, key, None, evidence, status)
+        consumed.add(key)
+
     def number(value):
         from app.services.document_workflow import normalize_money
         return normalize_money(value)
@@ -259,29 +267,42 @@ def collect_loan_facts(state, text, current=None):
     clauses = re.split(r'(?<=[.!?;])\s+(?=[А-ЯЁ\d])', text.strip(' .'))
     short_date = r'\d{1,2}\s+' + MONTH + r'(?:\s+\d{4}(?:\s*года)?)?'
     for clause in clauses:
-        agreement = re.search(r'(?:письменн\w*\s+)?договор[ау]?\s+займа\s*№\s*[\w/-]+(?:\s+от\s+' + DATE + r')?', clause, re.I)
+        agreement = re.search(
+            r'(?:письменн\w*\s+)?договор[ау]?\s+займа\s*№\s*[\w/-]+'
+            r'(?:\s+(?:от|заключ[её]н\w*|подписан\w*|оформлен\w*)\s+'+DATE+r')?',
+            clause, re.I)
         if agreement:
             reference = re.sub(r'^договор[ау]\b', 'договор', agreement[0], flags=re.I)
             if re.search(r'беспроцент', text, re.I):
                 reference += '. Заём беспроцентный.'
-            put('agreement', reference, text)
+            put('agreement', reference, agreement[0])
         if re.search(r'\bподписал[аи]?\s+расписку\b', clause, re.I):
             put('agreement', 'Заёмщик подписал расписку.', clause)
-        due = re.search(r'(?:срок\s+возврата\s*(?:займа\s*)?[-—–:]?\s*|(?:вернуть|возврат\w*).{0,65}?(?:не позднее|до)\s+)(' + DATE + '|' + short_date + r')', clause, re.I)
+        due = re.search(r'(?:срок\s+возврата\s*(?:займа\s*)?[-—–:]?\s*|(?:вернут\w*|возврат\w*|возвращ\w*).{0,65}?(?:не позднее|до)\s+)(' + DATE + '|' + short_date + r')', clause, re.I)
         if due:
             put('due_date', due[1] if _dates(due[1]) else 'до ' + due[1] + ' (год не указан)', due[0])
         if re.search(r'\b(?:хочу|прошу)\s+взыскать\s+только\s+остаток\s+(?:основного\s+)?долга\b', clause, re.I):
             put('requests', clause, clause)
         if re.search(r'\bрасписка\s+и\s+банковская\s+выписка\s+(?:у\s+меня\s+)?есть\b', clause, re.I):
             put('evidence', clause, clause)
-        transfer = re.search(r'\b(?:передал[аи]?|одолжил[аи]?|предоставил[аи]?)\b', clause, re.I)
+        # A bank operation can describe the original loan just as naturally as
+        # "передал": "истец перевела ответчику 300 000 рублей".  Keep this
+        # principal separate from the later "перевёл мне" repayment pattern.
+        transfer = re.search(
+            r'\b(?:передал[аи]?|одолжил[аи]?|предоставил[аи]?|'
+            r'перев[её]л[аи]?|перечисл[ил][аи]?)\b'
+            r'\s+(?:ответчику|за[её]мщику|получателю|(?P<person>'+NAME+r'))?\s*'
+            r'(?P<amount>'+MONEY+r')', clause, re.I,
+        )
         if transfer:
-            money = re.search(MONEY, clause, re.I)
+            money = re.search(MONEY, transfer.group('amount') or '', re.I)
             if money and not facts.get('principal_edited'):
                 facts['principal'] = number(money[0])
                 facts['principal_evidence'] = clause
                 put('transfer', clause, clause)
-            person = re.search(r'\b(?:передал[аи]?|одолжил[аи]?|предоставил[аи]?)\s+(' + NAME + r')', clause)
+            person = re.search(
+                r'\b(?:передал[аи]?|одолжил[аи]?|предоставил[аи]?|'
+                r'перев[её]л[аи]?|перечисл[ил][аи]?)\s+('+NAME+r')', clause)
             if person:
                 put('recipient', nominative_name(person[1]), person[0])
         if _NO_OTHER_PAYMENTS.fullmatch(clause.strip()):
@@ -290,6 +311,18 @@ def collect_loan_facts(state, text, current=None):
             facts['no_payments'] = True
             put('payments', 'Платежи в счёт возврата займа не поступали.', clause)
 
+        if re.search(r'\b(?:судебн\w*\s+приказ\w*|приказн\w*\s+поряд\w*)\b', clause, re.I) \
+                and re.search(r'\b(?:не\s+выдавал|не\s+подавал|не\s+получал|отмен[её]н\w*\s+не\s+был)', clause, re.I):
+            put_status('order_history', 'not_applicable', clause)
+
+        # A demand belongs to the pre-trial slot.  Do not let it become the
+        # contractual maturity date or the history of a court order.
+        if re.search(r'\b(?:направлен\w*|отправлен\w*|предъявлен\w*|направил[аи]?|отправил[аи]?)\b', clause, re.I) \
+                and re.search(r'\b(?:требован\w*|претензи\w*|обращени\w*)\b', clause, re.I):
+            put('pretrial', clause, clause)
+        if re.search(r'\b(?:прошу|требую)\s+взыскать\b', clause, re.I):
+            put('requests', clause, clause)
+
     # Monetary context is explicit here, so currencies may be omitted:
     # "из 60000 он вернул 20000 11 октября" is not a malformed amount.
     pair = re.search(r'\bиз\s+(' + NUMBER + r')\s*(?:руб\w*\.?\s*)?(?:(?:он|она|за[её]мщик)\s+)?(?:вернул[аи]?|погасил[аи]?|возвратил[аи]?)\s+(' + NUMBER + r')', text, re.I)
@@ -297,21 +330,89 @@ def collect_loan_facts(state, text, current=None):
         facts['principal'] = number(pair[1])
         facts['principal_evidence'] = pair[0]
     new_payments = False
-    for clause in clauses:
-        payment = re.search(r'\b(?:вернул[аи]?|погасил[аи]?|возвратил[аи]?|перев[её]л[аи]?\s+мне)\s+(' + NUMBER + r')(?:\s*руб\w*\.?)?', clause, re.I)
-        if not payment or re.search(r'\bне\s*$', clause[:payment.start()], re.I):
-            continue
-        amount = number(payment[1])
+    occurrences = []
+
+    def add_raw_occurrence(raw_amount, start, end, clause):
+        """Queue one literal repayment and its nearest date."""
+        amount = number(raw_amount)
         if amount is None:
-            continue
-        # Store a yearless date literally; it does not prevent subtracting the
-        # payment, but the penalty calculator must ask for its year.
+            return
         dates = list(re.finditer(DATE + '|' + short_date, clause, re.I))
-        payment_date = min(dates, key=lambda m: min(abs(m.start()-payment.end()), abs(m.end()-payment.start()))) if dates else None
+        payment_date = min(
+            dates,
+            key=lambda item: min(abs(item.start() - end), abs(item.end() - start)),
+        ) if dates else None
         raw_date = payment_date[0] if payment_date else ''
+        occurrences.append((amount, raw_date, clause))
+
+    def add_occurrence(match, clause):
+        add_raw_occurrence(
+            match[1] if match.lastindex and match.lastindex >= 1 else match[0],
+            match.start(), match.end(), clause,
+        )
+
+    for clause in clauses:
+        # Date-leading repayment clauses preserve the date-to-amount pairing
+        # in prose such as "20.06.2026 он вернул 50 000 рублей, 15.07.2026 —
+        # ещё 30 000 рублей".  Nearest-date matching over the whole sentence
+        # assigns both amounts to the second date.
+        date_leading = list(re.finditer(
+            r'(?P<date>(?:'+DATE+r'|'+short_date+r'))'
+            r'(?!\s+\d{4}(?:\s*года?)?\b)(?![\d./])\s*(?:[-—:]\s*)?'
+            r'(?:(?:он|она|ответчик|за[её]мщик)\s+)?'
+            r'(?:(?:вернул[аи]?|погасил[аи]?|возвратил[аи]?|перев[её]л[аи]?\s+мне)\s+)?'
+            r'(?:ещ[её]\s+)?(?P<amount>'+NUMBER+r')(?:\s*руб\w*\.?)?',
+            clause, re.I,
+        ))
+        for payment in date_leading:
+            amount = number(payment['amount'])
+            if amount is not None:
+                occurrences.append((amount, payment['date'], clause))
+
+        # Ordinary prose: "он вернул 100 000 рублей 15.04.2026".
+        regular = list(re.finditer(
+            r'\b(?:вернул[аи]?|погасил[аи]?|возвратил[аи]?|перев[её]л[аи]?\s+мне)\s+'
+            r'(' + NUMBER + r')(?:\s*руб\w*\.?)?', clause, re.I,
+        ))
+        for payment in regular:
+            if date_leading and any(
+                    payment.start(1) >= item.start('amount')
+                    and payment.end(1) <= item.end('amount')
+                    for item in date_leading):
+                continue
+            if not re.search(r'\bне\s*$', clause[:payment.start()], re.I):
+                add_occurrence(payment, clause)
+
+        # List-shaped prose is common in real answers: "частично вернул:
+        # - 100 000 рублей 15.04.2026; - 50 000 рублей 10.05.2026".  The
+        # verb applies to every following bullet, so parse every money/date
+        # pair in that anchored segment rather than only the first token.
+        for anchor in re.finditer(
+            r'\b(?:частично\s+)?(?:вернул[аи]?|погасил[аи]?|возвратил[аи]?)\b',
+            clause, re.I,
+        ):
+            if date_leading:
+                continue
+            tail = clause[anchor.end():]
+            if not re.search(r'[:\-–—•;\n]', tail) or len(re.findall(MONEY, tail, re.I)) < 2:
+                continue
+            for money_match in re.finditer(MONEY, tail, re.I):
+                add_raw_occurrence(
+                    money_match[0], anchor.end() + money_match.start(),
+                    anchor.end() + money_match.end(), clause,
+                )
+
+        # When the active question is specifically about partial repayment,
+        # users often answer with bullets only.  The question supplies the
+        # repayment meaning, so a verb is not required in this one context.
+        if current == 'payments' and not regular and not re.search(r'\b(?:вернул|погасил|возвратил|перев[её]л)\w*\b', clause, re.I):
+            for money_match in re.finditer(MONEY, clause, re.I):
+                add_raw_occurrence(money_match[0], money_match.start(), money_match.end(), clause)
+
+    for amount, raw_date, evidence in occurrences:
         full_dates = _dates(raw_date)
         event = {'amount': amount, 'date': full_dates[0].isoformat() if full_dates else None,
-                 'date_text': raw_date, 'evidence': clause}
+                 'date_text': raw_date, 'evidence': evidence}
         events = facts.setdefault('payments', [])
         if any(e.get('date_text') == raw_date and amount in e.get('superseded_amounts', []) for e in events):
             continue
@@ -354,7 +455,10 @@ def collect_loan_facts(state, text, current=None):
                     event.update(date=dates[0].isoformat(), date_text=event['date_text'] + ' ' + year + ' года')
                     consumed.add('payments')
     if new_payments or pair or consumed & {'transfer', 'payments'}:
-        source = '\n'.join([facts.get('principal_evidence', ''), *(e['evidence'] for e in facts.get('payments', []))])
+        source = '\n'.join(dict.fromkeys(
+            value for value in [facts.get('principal_evidence', ''),
+                                *(e['evidence'] for e in facts.get('payments', []))]
+            if value))
         for field_key, value in _loan_values(facts).items():
             put(field_key, value, source or text, derived=True)
     return consumed

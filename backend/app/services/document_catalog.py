@@ -11,6 +11,27 @@ from app.services.document_routing import describes_property_flood
 # user should not have to call it a generic "товар" for the appropriate form
 # to be selected.
 _CONSUMER_GOODS = r'(?:товар|заказ|телефон|ноутбук|холодильник|стиральн\w* машин|телевизор|техник\w*|диван\w*|мебел\w*|шкаф\w*|кресл\w*|матрас\w*|стол\w*|стул\w*|кухн\w*)'
+_TOURISM_SUBJECT = (
+    r'туроператор|турагент|туристическ\w*\s+(?:продукт|услуг|поездк|пут[её]вк)|'
+    r'\bпут[её]вк\w*\b|отмен[её]н\w*\s+тур|забронированн\w*\s+отел'
+)
+
+
+def unsupported_catalog_subject(text):
+    """Return a high-signal domain only when no loaded document form exists.
+
+    It is safer to stop before semantic routing than to send a tourism claim
+    to the nearest consumer-goods template.  This guard is deliberately
+    domain-level, not a list of a particular user's sentences.
+    """
+    value = str(text or '').lower()
+    tourism = re.search(_TOURISM_SUBJECT, value, re.I)
+    if not tourism or not re.search(r'претенз|возврат|верну|отмен|оплат|деньг|договор', value, re.I):
+        return False
+    # Tourism used to be blocked here because it had no executable form.  It
+    # now has its own curated pre-trial template, so do not reject it before
+    # the normal scenario router sees the request.
+    return not is_catalog_form('pretense_tourism_refund')
 
 
 def is_rent_deposit_return(text):
@@ -79,6 +100,8 @@ def infer_catalog_scenario(kind,text):
         return None
     if kind in {'claim', 'pretense'} and describes_property_flood(t):
         return kind + '_damage_flood'
+    if kind == 'pretense' and re.search(_TOURISM_SUBJECT, t, re.I):
+        return 'pretense_tourism_refund'
     if kind=='claim':
         if re.search(r'расторжен.{0,15}брак|развод',t):return 'claim_divorce'
         if re.search(r'восстанов.{0,20}работ|незаконн.{0,15}увольнен',t):return 'claim_labor_reinstatement'
@@ -104,6 +127,18 @@ def infer_catalog_scenario(kind,text):
             return 'pretense_consumer_defective_service'
         if re.search(r'недостат|некачествен|плох|нарушен',t) and re.search(r'услуг|ремонт|\bработ(?:ы|у|ам|ах)\b',t):
             return 'pretense_consumer_defective_service'
+        # A short opening request such as «претензия продавцу о возврате
+        # предоплаты и неустойке» contains no product or delivery date yet.
+        # It is nevertheless a clear consumer prepayment/delivery dispute.
+        # Resolve this narrow intent before the semantic classifier can mistake
+        # «предоплата» for a commercial debt or supply claim.  Once the user
+        # supplies the dense account, the same scenario keeps all product,
+        # payment and chronology facts for GigaChat's contextual extraction.
+        if (re.search(r'\b(?:продавц\w*|магазин\w*|потребител\w*|покупател\w*)\b', t)
+                and re.search(r'предоплат\w*|аванс\w*', t)
+                and re.search(r'возврат\w*|вернут\w*|верн\w*', t)
+                and not re.search(r'исполнител\w*|услуг\w*|ремонт\w*|\bработ(?:а|ы|у|ой|ам|ах)\b', t)):
+            return 'pretense_consumer_late_delivery'
         # Bind the new wording to the product itself. A repair of a faulty
         # appliance or a service malfunction is not a sale-of-goods claim.
         if (re.search(r'\bнеисправн\w*\s+' + _CONSUMER_GOODS,t)
@@ -119,6 +154,10 @@ def infer_catalog_scenario(kind,text):
 
 def catalog_clarification(state):
     text=' '.join([state.get('request',''),state.get('context',''),*state.get('user_turns',[])])
+    if unsupported_catalog_subject(text):
+        return ('В каталоге пока нет отдельной формы для претензии к туроператору или турагенту. '
+                'Описание ситуации сохранено, но я не буду подменять туристический спор формой о товаре, ремонте или иной услуге. '
+                'Добавьте специализированный туристический шаблон, прежде чем формировать документ.')
     if re.search(r'алимент',text,re.I):
         if re.search(r'задолжен|не (?:плат|выпла)|долг|за прошл|за прошед',text,re.I):
             return 'Нужно определить задолженность у пристава, взыскать неустойку или впервые установить алименты? Это разные формы; уже установленный размер выплат не заменяет выбор нужного обращения.'

@@ -13,7 +13,9 @@ CASES={'complaint_labor_agency','claim_alimony_fixed','claim_debt_loan'}
 # party and "никаких" does not become an address or passport requisite.
 NEGATIVE=re.compile(
     r'^(?:нет(?:\s+(?:ничего|данных|сведений))?|никак(?:их|ого|ой|ие)?|никто|никого|ничего|'
-    r'отсутств(?:ует|уют|овал|овали)?|не было|третьих лиц нет)[.! ]*$',
+    r'отсутств(?:ует|уют|овал|овали)?|не было|третьих лиц нет|позже|позднее|потом|'
+    r'не нужно|не требуется|не надо|не указыва(?:й|йте|ть)(?:\s+(?:это|эти(?:\s+(?:данные|реквизиты))?|их|данные|реквизиты|паспортные\s+данные))?|'
+    r'неизвестно|неизвестен|неизвестна|неизвестны)[.! ]*$',
     re.I,
 )
 MONTH=r'(?:январ[ья]|феврал[ья]|март[а]?|апрел[ья]|ма[йя]|июн[ья]|июл[ья]|август[а]?|сентябр[ья]|октябр[ья]|ноябр[ья]|декабр[ья])'
@@ -126,10 +128,17 @@ def collect_case_turn(state,text,key):
         # The opening description often already contains the receipt, transfer,
         # maturity date and demand.  Save those literal facts before asking the
         # same questions again; the case composer turns them into one coherent
-        # chronology at export time.
+        # chronology at export time.  A request such as "Составь иск по
+        # договору займа" is only a routing heading, not an agreement.
         if key is None:
-            if re.search(r'\bрасписк\w*\b|договор\w*\s+займ',t,re.I):
-                fill_if_missing('agreement',t,t)
+            agreement_fact = re.search(
+                r'\b(?:расписк\w*\b(?:[^.!?]{0,100}(?:от\s*'+DATE+r'|№\s*[\w/-]+))?'
+                r'|договор\w*\s+займ\w*\s*(?:№\s*[\w/-]+|от\s*'+DATE+r'|'
+                r'(?:заключ[её]н|подписан|оформлен)[^.!?]{0,50}'+DATE+r'))',
+                t, re.I,
+            )
+            if agreement_fact:
+                fill_if_missing('agreement',agreement_fact[0].strip(' ,;'),agreement_fact[0])
             if re.search(r'\b(?:дал[аи]?|передал[аи]?|перев[её]л[аи]?|предоставил[аи]?)\b.{0,100}\b(?:деньг|за[её]м)',t,re.I):
                 fill_if_missing('transfer',t,t)
             if re.search(r'\b(?:вернут|возврат|срок)\w*.{0,80}\b(?:до|не позднее)\s+'+DATE,t,re.I):

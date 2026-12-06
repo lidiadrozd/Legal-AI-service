@@ -12,12 +12,12 @@ ROLE_FIELDS = {'sender', 'recipient', 'employer', 'signature', 'counterparty_sig
 ROLE_FIELDS.update({'seller', 'seller_address'})
 ROLE_HINTS = {
     'sender': r'заявител|истец|доверител|от моего имени|меня зовут|я\s+[А-ЯЁ][а-яё-]+\s+[А-ЯЁ]',
-    'recipient': r'ответчик|адресат|представител|должник|продавец|роспотребнадзор|инспекц|роструд',
+    'recipient': r'ответчик|адресат|представител|должник|продавец|туроператор|турагент|роспотребнадзор|инспекц|роструд',
     'employer': r'работодател|работал[аи]?\s+(?:в|у)\b|работаю\s+(?:в|у)\b',
     'signature': r'подпиш|подписант|подписыва|подпись',
     'counterparty_signature': r'подпиш|подписант|подписыва|подпись',
-    'sender_address': r'мой адрес|прожива|зарегистрирован|адрес (?:истца|заявителя|доверителя)',
-    'recipient_address': r'адрес (?:ответчика|адресата|представителя|продавца|ведомства)|инспекц|роспотребнадзор',
+    'sender_address': r'мой адрес|прожива|зарегистрирован|адрес (?:истца|заявителя|доверителя|потребителя|нанимателя)',
+    'recipient_address': r'адрес (?:ответчика|адресата|представителя|продавца|туроператора|турагента|наймодателя|арендодателя|ведомства)|инспекц|роспотребнадзор',
     'employer_address': r'адрес работодателя|работодатель.{0,100}адрес|офис работодателя',
     'court': r'\bсуд\w*\b', 'party_details': r'инн|снилс|огрн|дата рождения|дата и место рождения',
     'property_address': r'поврежд[её]нн\w* квартир|залит\w* квартир|адрес квартир',
@@ -92,6 +92,12 @@ def clean_requisite(key, source):
     from app.services.document_field_safety import field_value_problem
     from app.services.document_dialogue import conversational_value, leaves_blank
     if field_value_problem(key,text)=='identity_is_description' or conversational_value(text) or leaves_blank(text):return None
+    if key in {'party_details','sender_details','recipient_details'}:
+        # These slots are only for identifiers and personal requisites.  A
+        # model may otherwise copy a whole party label here, which produces a
+        # second "Ответчик"/"Истец" block in the exported claim.
+        if not re.search(r'\b(?:ИНН|ОГРН|СНИЛС|паспорт|дата\s+рождения|место\s+рождения|место\s+работы|серия\s+и\s+номер|код\s+подразделения|кем\s+выдан)\b', text, re.I):
+            return None
     if key.endswith('_address'):
         from app.services.document_addresses import postal_phrase
         from app.services.document_source_quotes import source_sentences
@@ -102,8 +108,15 @@ def clean_requisite(key, source):
     if key in {'sender', 'recipient', 'employer'}:
         # Legacy extraction sometimes saved the following labelled address in
         # the person's name. Keep the identity only; the address has its slot.
-        text = re.split(r'[.;]\s*(?:мой\s+)?адрес(?:\s+[А-Яа-яЁё -]+)?\s*:', text, maxsplit=1, flags=re.I)[0]
-        return re.sub(r'^(?:работодатель|заявитель|истец|ответчик|адресат|заказчик|исполнитель|подрядчик|наймодатель|наниматель|продавец|покупатель)\s*[:—–-]\s*', '', text, flags=re.I).rstrip(' .')
+        text = re.split(
+            r'[,.;]\s*(?:мой\s+)?(?:почтовый\s+|юридический\s+)?адрес'
+            r'(?:\s+[А-Яа-яЁё -]+)?\s*:', text, maxsplit=1, flags=re.I,
+        )[0]
+        return re.sub(
+            r'^(?:потребитель|работодатель|заявитель|истец|ответчик|адресат|'
+            r'заказчик|исполнитель|подрядчик|наймодатель|наниматель|продавец|'
+            r'покупатель|туроператор|турагент)\s*[:—–-]\s*', '', text, flags=re.I,
+        ).rstrip(' .')
     if key == 'case_number':
         candidates = re.findall(r'(?<!\w)[А-ЯЁA-Zа-яёa-z0-9]+(?:[-/][А-ЯЁA-Zа-яёa-z0-9]+)+', text)
         candidates = [value for value in candidates if re.search(r'\d', value) and not re.fullmatch(r'\d{4}-\d{2}-\d{2}', value)]
@@ -138,6 +151,7 @@ FIELD_EDITOR_PROMPT = '''Ты редактор официально-делово
 Например: «ну мне не выплатили зп» → «Заработная плата мне не выплачена».
 Используй точные нейтральные предложения. Если исходный текст написан от первого лица, сохраняй первое лицо. Если в payload есть author_grammatical_gender, согласуй с ним род глаголов первого лица; без такого поля сохраняй явно указанный род. Не заменяй «я» на «заявитель».
 В заявлениях и жалобах предпочитай первое лицо: «Я приобрела», «Я обратился», «Прошу рассмотреть». Не пиши «Заявитель приобрела» или «Просить рассмотреть».
+Если поле вставляется внутрь готовой фразы шаблона, возвращай только недостающий фрагмент и не повторяй текст вокруг маркера. Для consumer_status после «Товар приобретён для» оставляй только цель; для payment_evidence после двоеточия — только названия подтверждающих документов. Поле purchase, если оно выводится отдельным абзацем, наоборот должно быть законченным предложением и сохранять товар, модель, номер заказа, даты и разные денежные роли из источника.
 В договоре сохраняй роли «Наймодатель», «Наниматель», «Заказчик», «Исполнитель», «Займодавец», «Заёмщик». Не превращай согласование будущих условий в описание уже совершённого нарушения.
 Не заменяй «мне не выплатили» на «мною не выплачено». roles закрепляет участников; не меняй их местами.
 Не добавляй правовые нормы, причины, события, доказательства, выводы экспертизы, обязательства или требования.

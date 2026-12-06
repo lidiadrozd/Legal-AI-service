@@ -1,0 +1,208 @@
+{
+  "scenario": "pretense_tourism_refund",
+  "title": "Претензия туроператору или турагенту о возврате денег за отменённый туристский продукт",
+  "family": "consumer_pretense",
+  "version": 1,
+  "fields": [
+    {
+      "key": "sender",
+      "label": "Потребитель",
+      "question": "Какое полное ФИО потребителя?",
+      "kind": "text",
+      "optional": false,
+      "when_field": null,
+      "when_values": [],
+      "choices": []
+    },
+    {
+      "key": "sender_address",
+      "label": "Адрес потребителя",
+      "question": "Какой полный почтовый адрес потребителя?",
+      "kind": "address",
+      "optional": false,
+      "when_field": null,
+      "when_values": [],
+      "choices": []
+    },
+    {
+      "key": "recipient",
+      "label": "Туроператор или турагент",
+      "question": "Какое полное наименование туроператора или турагента?",
+      "kind": "text",
+      "optional": false,
+      "when_field": null,
+      "when_values": [],
+      "choices": []
+    },
+    {
+      "key": "recipient_address",
+      "label": "Адрес туроператора или турагента",
+      "question": "Какой полный почтовый адрес туроператора или турагента известен?",
+      "kind": "address",
+      "optional": false,
+      "when_field": null,
+      "when_values": [],
+      "choices": []
+    },
+    {
+      "key": "agreement",
+      "label": "Договор реализации туристского продукта",
+      "question": "Укажите номер и дату договора реализации туристского продукта.",
+      "kind": "text",
+      "optional": false,
+      "when_field": null,
+      "when_values": [],
+      "choices": []
+    },
+    {
+      "key": "trip",
+      "label": "Туристский продукт и поездка",
+      "question": "Что входило в туристский продукт, куда и на какой срок планировалась поездка, сколько было туристов?",
+      "kind": "text",
+      "optional": false,
+      "when_field": null,
+      "when_values": [],
+      "choices": []
+    },
+    {
+      "key": "amount",
+      "label": "Стоимость туристского продукта",
+      "question": "Какова полная стоимость туристского продукта в рублях?",
+      "kind": "money",
+      "optional": false,
+      "when_field": null,
+      "when_values": [],
+      "choices": []
+    },
+    {
+      "key": "payment_facts",
+      "label": "Оплата туристского продукта",
+      "question": "Когда, полностью ли и каким способом оплачена поездка? Чем подтверждается оплата?",
+      "kind": "text",
+      "optional": false,
+      "when_field": null,
+      "when_values": [],
+      "choices": []
+    },
+    {
+      "key": "consumer_status",
+      "label": "Цель приобретения",
+      "question": "Поездка приобреталась для личных, семейных нужд или для предпринимательской деятельности?",
+      "kind": "text",
+      "optional": false,
+      "when_field": null,
+      "when_values": [],
+      "choices": []
+    },
+    {
+      "key": "cancellation",
+      "label": "Отмена туристского продукта",
+      "question": "Когда и по какой причине туроператор или турагент сообщил об отмене либо невозможности поездки?",
+      "kind": "text",
+      "optional": false,
+      "when_field": null,
+      "when_values": [],
+      "choices": []
+    },
+    {
+      "key": "alternative",
+      "label": "Предложенная замена",
+      "question": "Предлагалась ли замена тура, отеля или дат? Укажите предложение и вашу реакцию; если замены не было, так и напишите.",
+      "kind": "text",
+      "optional": true,
+      "when_field": null,
+      "when_values": [],
+      "choices": []
+    },
+    {
+      "key": "pretrial",
+      "label": "Отказ от договора и обращение к компании",
+      "question": "Когда и каким способом вы направили отказ от договора или требование о возврате денег? Как компания ответила?",
+      "kind": "text",
+      "optional": false,
+      "when_field": null,
+      "when_values": [],
+      "choices": []
+    },
+    {
+      "key": "requests",
+      "label": "Требование",
+      "question": "Что именно требуете вернуть или выплатить? Дополнительные суммы укажите отдельно.",
+      "kind": "text",
+      "optional": false,
+      "when_field": null,
+      "when_values": [],
+      "choices": []
+    },
+    {
+      "key": "additional_claims",
+      "label": "Дополнительные требования",
+      "question": "Заявляете ли убытки, проценты, неустойку или компенсацию морального вреда? Если нет, ответьте «нет». ",
+      "kind": "text",
+      "optional": true,
+      "when_field": null,
+      "when_values": [],
+      "choices": []
+    },
+    {
+      "key": "response_term",
+      "label": "Срок исполнения требования",
+      "question": "В какой срок просите вернуть деньги? Можно указать срок со дня получения претензии.",
+      "kind": "text",
+      "optional": false,
+      "when_field": null,
+      "when_values": [],
+      "choices": []
+    },
+    {
+      "key": "payment_details",
+      "label": "Способ возврата денежных средств",
+      "question": "Каким способом компания может вернуть деньги? Номер банковской карты в документ не включаем.",
+      "kind": "text",
+      "optional": true,
+      "when_field": null,
+      "when_values": [],
+      "choices": []
+    },
+    {
+      "key": "contacts",
+      "label": "Контактные данные",
+      "question": "Какой телефон или электронную почту указать для связи? Можно ответить «не знаю». ",
+      "kind": "text",
+      "optional": true,
+      "when_field": null,
+      "when_values": [],
+      "choices": []
+    },
+    {
+      "key": "attachments",
+      "label": "Приложения",
+      "question": "Какие документы приложите к претензии? Если приложений нет, ответьте «нет». ",
+      "kind": "text",
+      "optional": false,
+      "when_field": null,
+      "when_values": [],
+      "choices": []
+    },
+    {
+      "key": "date",
+      "label": "Дата документа",
+      "question": "Какую дату составления документа указать?",
+      "kind": "date",
+      "optional": false,
+      "when_field": null,
+      "when_values": [],
+      "choices": []
+    },
+    {
+      "key": "signature",
+      "label": "Подписант",
+      "question": "Кто подпишет претензию: вы лично или представитель? Можно написать «я лично». ",
+      "kind": "text",
+      "optional": false,
+      "when_field": null,
+      "when_values": [],
+      "choices": []
+    }
+  ]
+}

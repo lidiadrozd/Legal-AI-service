@@ -88,6 +88,51 @@ def add_missing_locality(previous, message):
     return f'{locality}, {previous}'
 
 
+def postal_value(raw):
+    """Keep the supplied postal components together and stop at the next statement."""
+    from app.services.document_source_quotes import source_sentences
+
+    raw = re.split(r'[,;]\s*(?=(?:телефон|e-mail|электронная почта|ИНН|ОГРН)\s*[:—-])',
+                   raw, maxsplit=1, flags=re.I)[0]
+    parts = source_sentences(raw)
+    if not parts:
+        return ''
+    address = parts[0]
+    for part in parts[1:]:
+        # A multiline postal address may continue after a newline or semicolon.
+        if not re.match(r'^(?:\d{6}\b|(?:г\.|ул\.|д\.|кв\.|корп\.|стр\.|обл\.|'
+                        r'город|улица|дом|квартира|корпус|строение|район|индекс)(?:\s|\d))', part, re.I):
+            break
+        address = address.rstrip(' ,.;') + ', ' + part
+    return address.strip(' ;')
+
+
+def _labelled_address_value(raw):
+    """Extract only the address after an explicit ``Адрес:`` label.
+
+    Dense answers commonly look like ``Наниматель — ФИО, адрес: ...``. The
+    role collector used to pass the whole segment to the address normalizer,
+    so the person's name and the next legal sentence could become part of the
+    address error. This helper is used only for explicitly labelled role
+    addresses; an ordinary free-form address is left untouched.
+    """
+    text = (raw or '').strip()
+    marker = re.search(
+        r'(?:^|[,;\n])\s*(?:(?:почтовый|юридический)\s+)?адрес\s*[:—–-]\s*',
+        text, re.I,
+    )
+    if not marker:
+        return text
+    value = text[marker.end():]
+    value = re.split(
+        r'\s+(?=(?:наймодател\w*|нанимател\w*|арендодател\w*|арендатор\w*|'
+        r'туроператор\w*|турагент\w*|продавец\w*|покупател\w*|'
+        r'заказчик\w*|исполнител\w*|истец\w*|ответчик\w*)\s*[—–:-])',
+        value, maxsplit=1, flags=re.I,
+    )[0]
+    return value.strip(' ,;')
+
+
 def collect_role_addresses(state, message):
     """Apply explicitly assigned addresses together, including corrections."""
     from app.services.document_case_facts import set_field
@@ -97,13 +142,18 @@ def collect_role_addresses(state, message):
     roles=[(r'прод[ао]в[е]?ц',r'продав'),(r'потребител|покупател',r'потребител|покупател'),
            (r'за[её]мщик',r'за[её]мщик'),(r'займодав[е]?ц',r'займодав'),
            (r'ист[е]?ц',r'истец'),(r'ответчик',r'ответчик'),
-           (r'исполнител',r'исполнител'),(r'подрядчик',r'подрядчик'),(r'заказчик',r'заказчик')]
+           (r'исполнител',r'исполнител'),(r'подрядчик',r'подрядчик'),(r'заказчик',r'заказчик'),
+           (r'наймодател',r'наймодател'),(r'нанимател',r'нанимател'),
+           (r'арендодател',r'арендодател'),(r'арендатор',r'арендатор'),
+           (r'туроператор',r'туроператор'),(r'турагент',r'турагент')]
     pattern='|'.join('(?:'+match+r')\w*' for match,_ in roles)
-    labels=list(re.finditer(r'(?:это\s+у\s+|адрес\s+|у\s+)?('+pattern+r')(?:\s+[^:;\n.]{1,110})?\s*:\s*',message,re.I))
+    labels=list(re.finditer(r'(?:это\s+у\s+|адрес\s+|у\s+)?('+pattern+r')(?:\s+[^:;\n.]{1,110})?\s*[:—–-]\s*',message,re.I))
     consumed=set()
     for i,match in enumerate(labels):
         raw=message[match.end():labels[i+1].start() if i+1<len(labels) else len(message)]
         raw=re.sub(r',?\s*(?:а\s*)?(?:это\s+)?(?:у\s+)?$','',raw).strip(' ,;')
+        raw=_labelled_address_value(raw)
+        raw=postal_value(raw)
         role=next(label for pattern,label in roles if re.match(pattern,match[1],re.I))
         candidates=[party+'_address' for party in ('sender','recipient','seller','employer')
                     if party in specs and party+'_address' in specs and re.search(role,specs[party].label,re.I)]
@@ -111,7 +161,7 @@ def collect_role_addresses(state, message):
         # sender, while a consumer demand addresses the seller as recipient.
         if len(candidates)!=1:continue
         key=candidates[0]
-        if not address_error(normalize_address(raw)):
+        if raw and not address_error(normalize_address(raw)):
             set_field(state,key,raw,match[0]+raw)
             state['fields'][key]['address_components']=components(state['fields'][key]['value'])
             consumed.add(key)

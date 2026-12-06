@@ -56,13 +56,17 @@ _DAMAGE_AMOUNT_CONTEXT = re.compile(
 )
 _PRIMARY_KINDS = {"damage", "principal"}
 _ANCILLARY_COST_KINDS = {"expenses", "valuation", "court_cost", "representative_cost"}
+# A named moral-damage amount is also an explicit monetary demand.  It is not
+# a litigation cost, but it must survive a same-turn statutory calculation
+# request instead of disappearing from the final total.
+_DECLARED_COMPONENT_KINDS = _ANCILLARY_COST_KINDS | {"moral"}
 _FORMULA_INPUT_RULE_IDS = {
     "civil_395", "contract_interest", "contract_penalty", "consumer_delay_penalty",
     "labor_delay_236", "alimony_penalty", "interest_basis", "penalty_basis",
 }
 _CALCULATION_INPUT_FIELDS = {
     "amount", "calculation", "costs", "litigation_costs", "penalty_calculation",
-    "period_payments", "additional_claims",
+    "period_payments", "additional_claims", "requests",
 }
 _FRAGMENT_SEPARATOR = re.compile(
     r"[;,\n]+|[!?](?=\s)|\.(?=\s+(?:[А-ЯЁA-Z]|\d{1,2}[./]))"
@@ -167,6 +171,22 @@ def extract_components(text: str) -> tuple[list[dict[str, str]], list[str]]:
             continue
         if any(match.start() < stop and start < match.end() for start, stop in legal_spans):
             continue
+        # A numbered demand such as ``3. возместить расходы — 3 000
+        # рублей`` contains several digits, but the leading ``3`` is a list
+        # ordinal, not a monetary component.  It used to be labelled as an
+        # expense/penalty by the nearby words and corrupted the total.
+        tail = text[match.end():]
+        prefix = text[:match.start()].rstrip()
+        list_marker = (tail.startswith('. ') or tail.startswith(') ')
+                       or tail.startswith('.\n') or tail.startswith(')\n')
+                       ) and len(tail) > 2 and tail[2].isalpha()
+        if (list_marker and not match['currency'] and not match['scale']
+                and (not prefix or prefix[-1] in ':;\n')):
+            continue
+        # Day counts and percentages are operands of a legal formula, not
+        # rouble components when the user omitted a currency marker.
+        if not match['currency'] and re.match(r'\s*(?:дн\w*|день\w*|дн\.|%)', tail, re.I):
+            continue
         # A contract rate (for example, ``0.1% per day``) is an input to a
         # legal formula, never a ruble component of the claim.
         if text[match.end():].lstrip().startswith("%"):
@@ -267,7 +287,14 @@ def _capture_active_amount(
     in the active ``amount`` field and only when it is the sole such literal;
     a named interest, penalty, or several unexplained sums remain untouched.
     """
-    if current != "amount" or "amount" not in specs:
+    # A dense answer to a formula question is still an ordinary source of the
+    # principal.  In particular, the first penalty question is often shown
+    # while the cursor is on ``requests`` or ``calculation``.  Requiring the
+    # cursor to be exactly ``amount`` made the ledger ask for a debt which had
+    # already been stated in the same message.
+    if ("amount" not in specs
+            or (current != "amount" and current not in _CALCULATION_INPUT_FIELDS)
+            or current is None):
         return False
     stored = state.setdefault("fields", {}).get("amount", {})
     if isinstance(stored, dict) and stored.get("status") == "filled" and stored.get("value"):
@@ -277,6 +304,26 @@ def _capture_active_amount(
         unnamed = [item for item in parsed if item.get("kind") == "other"]
         if len(unnamed) == 1:
             candidates = unnamed
+    # The same principal is commonly mentioned as both the price and the
+    # amount claimed.  ``extract_components`` normally deduplicates that pair,
+    # but keep the bridge safe if a provider supplies two differently labelled
+    # quotes.  Never choose between different monetary roles silently.
+    by_value = {}
+    for item in candidates:
+        by_value.setdefault(item["value"], item)
+    if len(by_value) == 1:
+        candidates = list(by_value.values())
+    if len(candidates) != 1:
+        principal_context = re.compile(
+            r"\b(?:основн\w*\s+(?:долг\w*|сумм\w*)|задолженн\w*|"
+            r"остаток(?:\s+основн\w*)?|неоплаченн\w*\s+(?:долг\w*|сумм\w*)|"
+            r"требую\s+взыскать|требую\s+оплатить|сумм\w*\s+требован\w*)\b",
+            re.I,
+        )
+        labelled = [item for item in candidates if principal_context.search(item.get("evidence", ""))]
+        if len(labelled) != 1:
+            return False
+        candidates = labelled
     if len(candidates) != 1:
         return False
     candidate = candidates[0]
@@ -303,7 +350,7 @@ def _record_formula_costs(
     """
     if not (named_formula & _FORMULA_INPUT_RULE_IDS):
         return
-    costs = [item for item in parsed if item.get("kind") in _ANCILLARY_COST_KINDS]
+    costs = [item for item in parsed if item.get("kind") in _DECLARED_COMPONENT_KINDS]
     if not costs:
         return
     existing = state.get("calculation_ledger")

@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app.services.document_workflow import new_state, advance_interview, _needs_contextual_fact_capture
+from app.services.document_workflow import new_state, advance_interview, pending_fields, _needs_contextual_fact_capture
 from app.services.document_conversation import conversational_interview_turn
 from app.services.document_scenarios import SCENARIOS
 
@@ -14,6 +14,20 @@ NARRATIVE = ('Я, Денис Игоревич Романов, передал П�
              '1 сентября 2026 года по договору займа № 14. Заём беспроцентный, срок возврата — 30 сентября 2026 года. '
              'Договор предусматривает неустойку 0,1% от непогашенного долга за каждый календарный день просрочки. '
              'По договору платёж уменьшает базу начисления со дня поступления, включая этот день.')
+
+REPORTED_DENSE_LOAN = (
+    'Истец — Романова Екатерина Андреевна, адрес: г. Воронеж, ул. Плехановская, д. 36, кв. 12. '
+    'Ответчик — Гусев Николай Викторович, адрес неизвестен, последний известный адрес: '
+    'г. Воронеж, ул. Ломоносова, д. 9, кв. 27. Договор займа № З-18/26 заключён 18.04.2026. '
+    '19.04.2026 истец перевела ответчику 300 000 рублей, в назначении платежа указано '
+    '«заём по договору З-18/26». Возвратить всю сумму ответчик должен был до 01.09.2026. '
+    '20.06.2026 он вернул 50 000 рублей, 15.07.2026 — ещё 30 000 рублей. Других платежей не было. '
+    'Остаток основного долга составляет 220 000 рублей. Проценты, штрафы и убытки не заявляю. '
+    '10.09.2026 направлено требование о возврате остатка, ответа нет. Судебный приказ не выдавался. '
+    'Прошу взыскать 220 000 рублей основного долга. Приложу договор, платёжное поручение на 300 000 рублей, '
+    'подтверждения частичных возвратов и досудебное требование. Телефон: +7 906 777-61-61. '
+    'Дата документа — сегодня.'
+)
 
 
 @pytest.fixture
@@ -34,6 +48,36 @@ async def test_dense_later_answer_captures_due_date_transfer_and_contract(offlin
     assert state['loan_facts']['principal'] == '60000.00'
     assert state['calculation_facts']['contract_penalty']['rate_percent'] == '0.1'
     assert 'provider_failure' not in state
+
+
+@pytest.mark.asyncio
+async def test_reported_dense_loan_keeps_principal_separate_from_balance_and_does_not_repeat_roles(offline):
+    from app.services.document_form_composition import form_presentation_fields
+
+    prompt = 'Составь исковое заявление о взыскании долга по договору займа'
+    state, _, _ = await advance_interview(new_state(prompt), prompt)
+    state, _, _ = await advance_interview(state, REPORTED_DENSE_LOAN)
+
+    assert state['fields']['sender']['value'] == 'Романова Екатерина Андреевна'
+    assert state['fields']['recipient']['value'] == 'Гусев Николай Викторович'
+    assert state['fields']['sender_address']['value'] == 'г. Воронеж, ул. Плехановская, д. 36, кв. 12'
+    assert state['fields']['recipient_address']['value'] == 'г. Воронеж, ул. Ломоносова, д. 9, кв. 27'
+    assert 'sender' not in [field.key for field in pending_fields(state)]
+    assert 'recipient' not in [field.key for field in pending_fields(state)]
+    assert state['fields']['agreement']['value'] == 'Договор займа № З-18/26 заключён 18.04.2026'
+    assert '300 000' in state['fields']['transfer']['value']
+    assert state['fields']['amount']['value'] == '220000.00'
+    assert [(item['amount'], item['date']) for item in state['loan_facts']['payments']] == [
+        ('50000.00', '2026-06-20'), ('30000.00', '2026-07-15')
+    ]
+    assert state['fields'].get('party_details', {}).get('status') != 'filled'
+
+    presentation = form_presentation_fields(state)
+    assert '300 000 рублей' in presentation['transfer']['value']
+    assert '220 000 рублей' not in presentation['transfer']['value']
+    assert presentation.get('party_details', {}).get('value') is None
+    assert state['fields'].get('signature', {}).get('value') != 'Дата документа — сегодня'
+    assert 'Дата документа' not in (presentation.get('signature', {}).get('value') or '')
 
 
 @pytest.mark.asyncio
@@ -71,6 +115,63 @@ async def test_contract_penalty_uses_original_balance_before_payment(offline):
 def test_dense_answer_is_extracted_even_if_it_ends_with_a_question():
     assert _needs_contextual_fact_capture(SCENARIOS['contract_work'], 'subject',
         'Нужно покрасить стены. Работы с 10 по 20 ноября 2026 года. Цена 45 000 рублей. Краску предоставляет заказчик. Что ещё нужно?')
+
+
+def test_bulleted_partial_repayments_are_kept_as_separate_loan_events():
+    from app.services.document_loan_facts import collect_loan_facts
+
+    source = (
+        'Договор займа № Z-03/26 заключён 01.03.2026. 03.03.2026 я передал '
+        'ответчику 600 000 рублей банковским переводом. Срок возврата всей '
+        'суммы — 30.06.2026. Ответчик частично вернул: - 100 000 рублей '
+        '15.04.2026; - 50 000 рублей 10.05.2026. Других платежей не было.'
+    )
+    state = new_state('Иск о взыскании долга по договору займа.')
+    state['scenario'] = 'claim_debt_loan'
+    collect_loan_facts(state, source)
+
+    assert [(item['amount'], item['date']) for item in state['loan_facts']['payments']] == [
+        ('100000.00', '2026-04-15'), ('50000.00', '2026-05-10')
+    ]
+    assert state['fields']['amount']['value'] == '450000.00'
+
+
+def test_bulleted_payment_answer_without_a_verb_uses_the_active_payment_question():
+    from app.services.document_loan_facts import collect_loan_facts
+
+    state = new_state('Иск о взыскании долга по договору займа.')
+    state['scenario'] = 'claim_debt_loan'
+    collect_loan_facts(state, '- 100 000 рублей 15.04.2026; - 50 000 рублей 10.05.2026.', 'payments')
+
+    assert len(state['loan_facts']['payments']) == 2
+    assert [item['date'] for item in state['loan_facts']['payments']] == ['2026-04-15', '2026-05-10']
+
+
+def test_two_loan_payments_are_rendered_as_separate_document_facts():
+    from app.services.document_form_composition import form_presentation_fields
+    from app.services.document_scenarios import SCENARIOS
+    from app.services.document_template_library import load_text_package
+    from app.services.document_loan_facts import collect_loan_facts
+
+    scenario = 'claim_debt_loan'
+    source = (
+        'Договор займа № Z-03/26 заключён 01.03.2026. 03.03.2026 я передал '
+        'ответчику 600 000 рублей банковским переводом. Срок возврата всей '
+        'суммы — 30.06.2026. Ответчик частично вернул: - 100 000 рублей '
+        '15.04.2026; - 50 000 рублей 10.05.2026. Других платежей не было.'
+    )
+    state = new_state('Составь иск о взыскании долга по договору займа.')
+    state.update(scenario=scenario, phase='ready', text_package=load_text_package(SCENARIOS[scenario]))
+    state['fields'] = {field.key: {'status': 'unknown', 'value': None} for field in SCENARIOS[scenario].fields}
+    collect_loan_facts(state, source)
+
+    fields = form_presentation_fields(state)
+    rendered = fields['payments']['value']
+    assert '100 000 рублей' in rendered
+    assert '15.04.2026' in rendered
+    assert '50 000 рублей' in rendered
+    assert '10.05.2026' in rendered
+    assert rendered.count('рублей') >= 2
 
 
 @pytest.mark.asyncio

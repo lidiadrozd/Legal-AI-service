@@ -191,7 +191,7 @@ async def prepare_interview_file(chat, user_id, db, *, incomplete_calculation=Fa
     from app.services.document_scenarios import SCENARIOS, render_scenario
     from app.services.document_dialogue import is_manual_blank
     from app.services.document_workflow import pending_fields, sanitize_interview
-    from app.services.document_drafting import prepare_document_draft, presentation_fields, narrative_keys, facts_digest, DraftPreparationError, draft_is_current
+    from app.services.document_drafting import prepare_document_draft, source_bound_draft, presentation_fields, narrative_keys, facts_digest, DraftPreparationError, draft_is_current
     from app.services.document_export_contract import EDITOR_VERSION, export_package, validate_export_blocks
     from app.services.document_fact_provenance import (
         PROVENANCE_VERSION, audit_sensitive_fields, sanitize_sensitive_state,
@@ -260,14 +260,18 @@ async def prepare_interview_file(chat, user_id, db, *, incomplete_calculation=Fa
                 from app.services.document_form_composition import prepare_form_document
                 state,usage=await prepare_form_document(state,None)
             else:
-                if hasattr(exc, "partial_state"):
-                    state = exc.partial_state
-                if isinstance(exc, DraftPreparationError):
-                    state = exc.partial_state
-                    state["draft_failure_fields"] = exc.keys
-                state["draft_error"] = "editor_unavailable" if not isinstance(exc, DraftPreparationError) else "editor_validation"
-                chat.document_workflow = state
-                raise HTTPException(502, "Факты сохранены, но официальную редакцию пока не удалось проверить. Повторите подготовку файла.") from exc
+                fallback = source_bound_draft(state)
+                if fallback is not None:
+                    state, usage = fallback
+                else:
+                    if hasattr(exc, "partial_state"):
+                        state = exc.partial_state
+                    if isinstance(exc, DraftPreparationError):
+                        state = exc.partial_state
+                        state["draft_failure_fields"] = exc.keys
+                    state["draft_error"] = "editor_unavailable" if not isinstance(exc, DraftPreparationError) else "editor_validation"
+                    chat.document_workflow = state
+                    raise HTTPException(502, "Факты сохранены, но официальную редакцию пока не удалось проверить. Повторите подготовку файла.") from exc
         await record_llm_usage(db, user_id=user_id, chat_id=chat.id, message_id=None,
                                model=settings.llm_model, cached=False, usage=usage, commit=False)
     chat.document_workflow = state
@@ -310,8 +314,10 @@ async def prepare_interview_file(chat, user_id, db, *, incomplete_calculation=Fa
         from app.services.document_template_library import render_package_blocks, format_template_fields
         final_blocks = render_package_blocks(package, scenario, document_fields, format_template_fields(scenario, document_fields))
         validate_export_blocks(final_blocks)
-    note_blocks = ([{'role': 'heading', 'text': 'Рабочий черновик. Денежный расчёт не завершён.'},
-                    *({'role': 'body', 'text': line} for line in notes)] if notes else [])
+    # Unfinished calculations are already recorded in readiness and field
+    # statuses. Internal controller diagnostics are not legal facts and must
+    # not be prepended to the exported document.
+    note_blocks = []
     text = render_scenario(scenario, document_fields, package)
     if note_blocks:
         text = '\n'.join(block['text'] for block in note_blocks) + '\n\n' + text
@@ -334,8 +340,7 @@ async def prepare_interview_file(chat, user_id, db, *, incomplete_calculation=Fa
                 if not any(item['field']==key for item in state['readiness']['legal_review']):
                     state['readiness']['legal_review'].append({'field':key,'label':labels[key]})
                 state['readiness']['status']='incomplete_draft'
-            content = (fill_docx_template(package, scenario, document_fields, prefix=note_blocks)
-                       if notes else fill_docx_template(package, scenario, document_fields))
+            content = fill_docx_template(package, scenario, document_fields)
             if output_format == 'pdf':
                 import asyncio
                 content = await asyncio.to_thread(docx_to_pdf, content)

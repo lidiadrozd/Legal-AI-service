@@ -79,6 +79,13 @@
       "lawyer_reviewed": false
     },
     {
+      "scenario": "pretense_tourism_refund",
+      "title": "Претензия туроператору или турагенту о возврате денег за отменённый туристский продукт",
+      "version": 1,
+      "questions": 20,
+      "lawyer_reviewed": false
+    },
+    {
       "scenario": "claim_consumer",
       "title": "Исковое заявление о защите прав потребителя",
       "version": 10,

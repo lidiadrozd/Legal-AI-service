@@ -30,9 +30,10 @@ def asks_for_help(message):
 _ENTRY_VERB = (r'(?:внесу|внес[её]м|внести|впишу|впишем|вписать|напишу|допишу|допишем|'
                r'заполню|заполним|заполнить|дополню|дополним|дополнить|'
                r'добавлю|добавим|добавить|укажу|укажем|указать)')
-_ENTRY_WHEN = r'(?:сам(?:а|и|остоятельно)?|вручную|позже|позднее|потом)'
+_ENTRY_WHEN = r'(?:сам(?:а|и|ому|ой|и|остоятельно)?|вручную|позже|позднее|потом)'
 _MANUAL_ENTRY = re.compile(
     r'\s*(?:остав(?:ь|ьте)\s+для\s+ручного\s+заполнения|'
+     r'не\s+указыва(?:й|йте|ть)(?:\s+(?:это|эти(?:\s+(?:данные|реквизиты))?|их|данные|реквизиты|паспортные\s+данные))?|'
     r'(?:не\s+указывай(?:те)?[, ]+)?(?:я\s+)?(?:(?:паспортные\s+данные|реквизиты|эти\s+данные)\s+)?'
     rf'(?:{_ENTRY_VERB}\s+{_ENTRY_WHEN}|{_ENTRY_WHEN}\s+{_ENTRY_VERB})(?:\s+{_ENTRY_WHEN})?)[.!\s]*', re.I)
 
@@ -52,6 +53,12 @@ def leaves_blank(message):
     if asks_for_help(message):
         return False
     if requests_manual_entry(message):return True
+    # Short answers such as "позднее" or "не нужно" are explicit control
+    # input, not document prose.  Without this guard they reach the generic
+    # text collector and are later printed as a standalone line in the DOCX.
+    if re.fullmatch(r'\s*(?:нет|никак(?:их|ого|ой|ие|ое)?|ничего|позже|позднее|потом|не нужно|не требуется|не надо|'
+                    r'неизвестно|неизвестен|неизвестна|неизвестны)[.! ]*', message, re.I):
+        return True
     if re.fullmatch(r'\s*(?:я\s+)?(?:без понятия|не имею понятия|не в курсе)[.! ]*', message, re.I):return True
     # A hesitant introduction must not erase the facts after it: "не знаю.
     # Работал ..." is an answer containing facts, not a request to leave blank.
@@ -76,6 +83,8 @@ def is_progress_message(message):
 
 
 def is_recall_request(message):
+    if re.fullmatch(r'\s*(?:я\s+)?написал[аи]?\s+выше[.! ]*', message, re.I):
+        return True
     if re.search(r'\bуже\s+(?:ответил[аи]?|указал[аи]?|написал[аи]?)\b', message, re.I):return True
     if re.search(r'\b(?:(?:смотри|посмотри|прочитай)|(?:писал|указал|сообщал|отвечал)[аи]?)\s+(?:(?:это|всё|все)\s+)?выше\b',message,re.I):return True
     if re.search(r'\b(?:написано|указано|сообщено|есть)\s+выше\b',message,re.I):return True
@@ -275,6 +284,8 @@ def field_guidance(state, key, scenario):
 
 
 def normalize_address(raw):
+    from app.services.document_addresses import postal_value
+    raw = postal_value(raw)
     raw=re.sub(r'^\s*адрес\s+(?:исполнител\w*|подрядчик\w*|заказчик\w*|займодав\w*|за[её]мщик\w*|нанимател\w*|наймодател\w*)(?:\s+[^:;\n]{1,110})?\s*:\s*','',raw,flags=re.I)
     raw=re.sub(r'^\s*(?:место (?:работы|жительства)|почтовый адрес|адрес(?: работодателя| истца| ответчика| заявителя)?)\s*[:—-]\s*','',raw,flags=re.I)
     value = re.sub(r"\s+", " ", raw.strip()).rstrip(".")

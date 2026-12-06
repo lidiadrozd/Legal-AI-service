@@ -193,7 +193,7 @@ async def _process_interview_turn(state,message,*,prior_user_turns=None):
     # incomplete field or ask the wording model to rephrase it as a question.
     if result.get('scenario') and result.get('phase') != 'cancelled' and not result.get('provider_failure'):
         plan = result.get('calculation_plan') or {}
-        if not plan.get('deferred') or not pending_fields(result):
+        if not pending_fields(result):
             review = pause_for_formula_review(result)
             if review:
                 if result.get('conversation') and result['conversation'][-1].get('role') == 'assistant':
@@ -383,6 +383,7 @@ async def _process_interview_turn(state,message,*,prior_user_turns=None):
                 key=plan.get('field');question=plan.get('question','').strip();explanation=plan.get('explanation','').strip()
                 if key not in {f.key for f in missing} or (locked and key!=locked):raise ValueError('Unknown field')
                 selected_item = result['fields'].get(key, {})
+                selected_spec = next(field for field in missing if field.key == key)
                 if selected_item.get('address_candidate') and selected_item.get('error'):
                     question = selected_item['error']
                     explanation = ''
@@ -392,6 +393,13 @@ async def _process_interview_turn(state,message,*,prior_user_turns=None):
                     # a different date from the user's account.
                     question = 'Какую дату составления документа указать?'
                     explanation = (selected_item.get('error') or '').split('?')[0] if selected_item.get('error') else ''
+                if key in {'sender_address', 'recipient_address', 'employer_address', 'property_address', 'source_address'}:
+                    # Address questions must always name the role. A model
+                    # can otherwise ask for a generic "полный адрес" and
+                    # make the user repeat the wrong party.
+                    from app.services.document_dialogue import question_text
+                    question = question_text(result, selected_spec)
+                    explanation = ''
                 if key in {'principal_details','agent_details'} and re.search(r'ФИО|полное\s+имя|как\s+зовут|фамили',question,re.I):raise ValueError('Это поле паспортных реквизитов, не имени. ФИО уже хранится отдельно')
                 if key in {'payment','payment_details','payment_method'} and re.search(r'срок действия|cvv|cvc|пин|код.{0,15}смс',question,re.I):raise ValueError('Нельзя запрашивать платёжные секреты')
                 if key=='agreement' and re.search(r'цель|основание займа',question,re.I):raise ValueError('Нужны реквизиты договора, не цель займа')
@@ -404,6 +412,13 @@ async def _process_interview_turn(state,message,*,prior_user_turns=None):
                     if 'работник' not in party and re.search(r'\bработник\w*\b',question,re.I):raise ValueError('Подписант не является работником по выбранному шаблону')
                 if re.search(r'реквизит\w*\s+продукт\w*|продукт\w*\s+магазин',question,re.I):raise ValueError('Нельзя искажать название работодателя')
                 if question.count('?')!=1 or len(question)>700 or '?' in explanation or len(explanation)>900:raise ValueError('Expected one question')
+                # One question mark is not sufficient: a model can join
+                # several interrogative sentences with a single final mark.
+                interrogatives = re.findall(
+                    r'(?<![а-яё])(?:какие|какой|какая|какое|кто|что|есть ли|были ли|обращались ли|'
+                    r'укажите|назовите|уточните)\b', question, re.I)
+                if len(interrogatives) > 1:
+                    raise ValueError('Question asks for several fields')
                 other_field=asks_another_field(key,question)
                 if other_field:raise ValueError('Question asks for another field: '+other_field)
                 if re.search(r'\{\{|source_text|системный промпт',question+explanation,re.I):raise ValueError('Service text')

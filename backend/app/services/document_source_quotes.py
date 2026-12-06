@@ -19,8 +19,13 @@ def literal_evidence(quote,message,evidence=''):
     """
     if not quote or not isinstance(quote,str):return None
     def pattern(value):
-        return r'\s+'.join(re.escape(token).replace('ё','[её]').replace('Ё','[ЕЁ]')
-                          for token in value.split())
+        body = r'\s+'.join(re.sub('[её]', '[её]', re.escape(token), flags=re.I)
+                           for token in value.split())
+        # A substring of another word or number cannot prove the user's
+        # statement (e.g. «нет» inside «кабинет» or 500 inside 1500).
+        start = r'(?<!\w)' if re.match(r'\w', value.strip()) else ''
+        end = r'(?!\w)' if re.search(r'\w$', value.strip()) else ''
+        return start + body + end
     matches=list(re.finditer(pattern(quote),message,re.I))
     if not matches:return None
     if evidence and evidence.strip() and evidence.strip().casefold()!=quote.strip().casefold():

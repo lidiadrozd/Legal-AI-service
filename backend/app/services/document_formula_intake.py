@@ -250,15 +250,48 @@ def _deep_merge(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[st
 
 def _rule_ids(state: Mapping[str, Any], text: str) -> set[str]:
     scenario = str(state.get("scenario") or "")
-    ids = detect_requested_rules(scenario, text)
-    ids.update(
-        str(item) for item in state.get("formula_requested_rules", ())
-        if isinstance(item, str)
-    )
-    plan = state.get("calculation_plan")
-    if isinstance(plan, Mapping) and not plan.get("deferred"):
-        ids.update(str(item) for item in plan.get("unresolved_rule_ids") or () if item)
+    direct = detect_requested_rules(scenario, text)
+    # A new explicit formula request starts a new calculation branch.  Do not
+    # merge it with a stale branch left by the previous document/question
+    # (for example, a duty review left after a penalty request). Numeric
+    # answers without legal vocabulary still use the remembered branch below.
+    if direct:
+        ids = set(direct)
+    else:
+        ids = {
+            str(item) for item in state.get("formula_requested_rules", ())
+            if isinstance(item, str)
+        }
+        plan = state.get("calculation_plan")
+        if isinstance(plan, Mapping) and not plan.get("deferred"):
+            ids.update(str(item) for item in plan.get("unresolved_rule_ids") or () if item)
+    if direct and "state_duty" not in direct:
+        # A pending automatic tariff check is a dependent background task,
+        # not part of the explicit penalty/interest answer being processed.
+        ids.discard("state_duty")
+    # An explicit negative answer corrects the calculation intent. A pending
+    # consumer penalty must not survive a loan answer such as
+    # «проценты и штрафы не заявляю». A same-turn positive request remains
+    # authoritative if both formulations are present.
+    negative = _declined_rule_ids(text)
+    ids.difference_update(negative - direct)
     return ids
+
+
+def _declined_rule_ids(text: str | None) -> set[str]:
+    """Return formula families explicitly excluded in the current reply."""
+    result: set[str] = set()
+    for clause in re.split(r"[.!?;\n]+", text or ""):
+        if not re.search(
+                r"\b(?:не\s+(?:заявля\w*|требу\w*|прошу\w*|взыскива\w*|начисля\w*))\b",
+                clause, re.I):
+            continue
+        if re.search(r"\bпроцент\w*\b", clause, re.I):
+            result.update({"civil_395", "contract_interest", "interest_basis"})
+        if re.search(r"\b(?:неустойк\w*|пен\w*|штраф\w*)\b", clause, re.I):
+            result.update({"consumer_delay_penalty", "contract_penalty", "labor_delay_236",
+                           "alimony_penalty", "penalty_basis"})
+    return result
 
 
 def _source_dates(state: Mapping[str, Any], *, consumer: bool = False) -> tuple[date | None, date | None]:
@@ -292,6 +325,33 @@ def _set_dates(
             if left and right >= left:
                 data.update(end_date=right.isoformat(), days=(right-left).days + 1, explicit_interval=True)
                 return
+    # A dense answer can contain an order/payment date, the contractual
+    # deadline, the actual status date, and the requested calculation period
+    # in that order.  Do not use the first/last dates from the whole message:
+    # when the end date is repeated, the generic date list may otherwise end
+    # at the start date of the explicit interval (for example 01.09–11.09).
+    # Capture the user's explicit numeric interval before looking at any other
+    # dates and preserve the stated inclusive boundary.
+    numeric_interval = re.search(
+        r'\bс\s+(?P<start>\d{1,2}[./]\d{1,2}[./]\d{2,4})\s+'
+        r'(?:по|до|[-–—])\s+(?P<end>\d{1,2}[./]\d{1,2}[./]\d{2,4})'
+        r'\s*(?P<inclusive>включительно)?',
+        text or '',
+        re.I,
+    )
+    if numeric_interval:
+        left_values = _dates(numeric_interval.group('start'))
+        right_values = _dates(numeric_interval.group('end'))
+        if len(left_values) == 1 and len(right_values) == 1:
+            left, right = left_values[0], right_values[0]
+            if right >= left:
+                data.update(
+                    start_date=left.isoformat(),
+                    end_date=right.isoformat(),
+                    days=(right - left).days + (1 if numeric_interval.group('inclusive') else 0),
+                    explicit_interval=True,
+                )
+                return
     interval=re.search(r'\bс\s+(\d{1,2})\s+по\s+(\d{1,2})\s+('+'|'.join(_MONTHS)+r')\s+(\d{4})(?:\s+года)?\s*(включительно)?',text,re.I)
     if interval:
         try:
@@ -309,7 +369,7 @@ def _set_dates(
         start = found[0]
     elif current in {"payment_date", "delivery_status", "delivery_date"} and found:
         end = found[-1]
-    elif len(found) >= 2:
+    elif len(found) >= 2 and current in _FORMULA_REPLY_FIELDS and len(text.strip()) <= 120:
         start, end = found[0], found[-1]
     elif len(found) == 1:
         # In a dedicated formula follow-up a single date completes the missing
@@ -414,14 +474,17 @@ def _consumer_policy(state: Mapping[str, Any]) -> dict[str, Any]:
                 ),
             }
         category = " ".join(filter(None, (
-            _field_value(state, "category"), _field_value(state, "purchase"), _field_value(state, "defects"),
-            _field_value(state, "facts"), _field_value(state, "seller_response"), _field_value(state, "requests"),
+            _field_value(state, "category"), _field_value(state, "goods_category"),
+            _field_value(state, "purchase"), _field_value(state, "defects"),
+            _field_value(state, "defect"), _field_value(state, "facts"),
+            _field_value(state, "seller_response"), _field_value(state, "requests"),
         ))).casefold()
         if re.search(r"достав|передач|предоплат", category):
             chosen = {"rate": "0.5", "source": "Статья 23.1 Закона РФ «О защите прав потребителей»", "cap": True}
         elif re.search(r"услуг|работ|ремонт|подряд", category):
             chosen = {"rate": "3", "source": "Статьи 28 и 31 Закона РФ «О защите прав потребителей»", "cap": True}
-        elif re.search(r"товар|покуп", category):
+        elif re.search(r"товар|покуп|смартфон|телефон|ноутбук|холодильник|телевизор|стиральн|диван|мебел|"
+                      r"неисправ|недостат|дефект|сломал|не\s+(?:работает|включается|держит)", category):
             chosen = {"rate": "1", "source": "Статья 23 Закона РФ «О защите прав потребителей»", "cap": False}
     if not chosen:
         return {
@@ -487,6 +550,15 @@ def _capture_rule_facts(state: dict[str, Any], text: str, current: str | None, r
             rule_facts["evidence"].append(text)
         if rule_id in {"civil_395", "labor_delay_236", "contract_interest", "contract_penalty"}:
             loan = state.get('loan_facts', {}) if rule_id in {'contract_interest', 'contract_penalty'} else {}
+            # The ordinary amount field is also the principal input for a
+            # statutory interest/penalty formula.  Preserve it in the rule
+            # facts before the plan chooses the next missing input; otherwise
+            # a dense answer containing ``50 000 рублей`` is immediately
+            # overwritten as an empty amount field.
+            amount_field = state.get('fields', {}).get('amount', {})
+            if (not loan.get('principal') and isinstance(amount_field, Mapping)
+                    and amount_field.get('status') == 'filled' and amount_field.get('value')):
+                rule_facts['principal'] = str(amount_field['value'])
             if loan.get('principal'):
                 rule_facts['principal'] = loan['principal']
                 if loan.get('payments'):
@@ -518,6 +590,12 @@ def _capture_rule_facts(state: dict[str, Any], text: str, current: str | None, r
                 if not loan.get('principal'):
                     _contract_payment_balance(state, rule_facts, text)
         elif rule_id == "consumer_delay_penalty":
+            # Policy diagnostics describe the current facts, not permanent
+            # user evidence. A resolved purpose/category must clear its old
+            # blocker; changing regimes must also discard the previous cap.
+            for key in ("consumer_policy_error", "consumer_policy_missing_field",
+                        "consumer_policy_question", "daily_rate_percent", "rate_source", "cap_amount"):
+                rule_facts.pop(key, None)
             rule_facts.update(_consumer_policy(state))
             _set_dates(rule_facts, state, text, current, consumer=True)
         elif rule_id == "alimony_penalty":
@@ -673,7 +751,34 @@ def synchronize_formula_plan(state: dict[str, Any], text: str = "", current: str
     if not force and not valuation and not known_balance and not should_plan(state, text, current):
         return None
     before = json.dumps({"plan": state.get("calculation_plan"), "fields": state.get("fields")}, ensure_ascii=False, sort_keys=True, default=str)
+    declined = _declined_rule_ids(text)
+    existing_plan = state.get("calculation_plan")
+    if declined:
+        # Remove only the declined formula branch. Arithmetic facts and the
+        # user's original narrative remain intact and can still be exported.
+        state["formula_requested_rules"] = [
+            item for item in state.get("formula_requested_rules", ())
+            if item not in declined
+        ]
+        stored_facts = state.get("calculation_facts")
+        if isinstance(stored_facts, dict):
+            for rule_id in declined:
+                stored_facts.pop(rule_id, None)
+        if isinstance(existing_plan, Mapping):
+            kept = [entry for entry in existing_plan.get("rules", ())
+                    if not (isinstance(entry, Mapping) and entry.get("id") in declined)]
+            existing_plan = {**existing_plan, "rules": kept}
+            state["calculation_plan"] = existing_plan if kept else None
+        for key, item in list(state.get("fields", {}).items()):
+            if (isinstance(item, Mapping) and item.get("origin") == "calculation_plan"
+                    and item.get("value") in {None, ""}):
+                state["fields"].pop(key, None)
     rule_ids = _rule_ids(state, text)
+    direct_rules = detect_requested_rules(str(state.get("scenario") or ""), text)
+    if direct_rules:
+        # Persist the new branch so a following ordinary answer does not
+        # resurrect formula families from an earlier turn or document.
+        state["formula_requested_rules"] = sorted(rule_ids)
     if rule_ids and not retry_sources:
         _capture_rule_facts(state, text, current, rule_ids)
     facts = _plan_facts(state)
@@ -695,7 +800,7 @@ def synchronize_formula_plan(state: dict[str, Any], text: str = "", current: str
         # there is no explicit formula request.
         requested=rule_ids or None,
         facts=facts,
-        existing_plan=state.get("calculation_plan"),
+        existing_plan=existing_plan,
     )
     # ``apply_plan_to_state`` can redirect a pending calculation from the
     # originating field to an actual template slot (for example, from a

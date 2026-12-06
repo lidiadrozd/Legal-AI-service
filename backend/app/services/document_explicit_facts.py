@@ -85,6 +85,65 @@ def safe_payment_value(value):
     return value
 
 
+def contact_only_value(value):
+    """Return a normalized contact when a payment slot contains only it.
+
+    A dense opening message may contain ``Контакт: +7 ...`` while the active
+    question is about payment details.  That is a role-placement error, not a
+    payment requisite.  Keep the check deliberately narrow: a bank account
+    or a real transfer instruction must not be rejected merely because it
+    contains digits.
+    """
+    from app.services.document_case_facts import normalize_contacts
+
+    text = (value or '').strip()
+    text = re.sub(
+        r'^(?:контакт(?:ные\s+данные)?|телефон|тел\.?|e-mail|email|'
+        r'электронная\s+почта)\s*[:—–-]\s*',
+        '', text, flags=re.I,
+    ).strip(' .;')
+    if not text:
+        return None
+    phone = re.fullmatch(r'\+?\d[\d ()-]{8,}\d', text)
+    email = re.fullmatch(r'[\w.+-]+@[\w.-]+\.[A-Za-zА-Яа-я]{2,}', text)
+    if not (phone or email):
+        return None
+    normalized = normalize_contacts(text)
+    return normalized or None
+
+
+def repair_contact_payment_fields(state):
+    """Move a contact accidentally saved as payment data to contacts.
+
+    This is a source-bound safety repair.  It never invents bank details and
+    never changes an actual transfer method such as ``перевод на карту``.
+    """
+    fields = state.get('fields', {})
+    for key in ('payment', 'payment_details', 'payment_method'):
+        item = fields.get(key, {})
+        if item.get('status') != 'filled' or not item.get('value'):
+            continue
+        contact = contact_only_value(item.get('value'))
+        if not contact:
+            continue
+        contacts = fields.get('contacts')
+        if contacts is not None and contacts.get('status') != 'filled':
+            fields['contacts'] = {
+                **contacts,
+                'status': 'filled',
+                'value': contact,
+                'original': item.get('original') or item.get('value'),
+                'evidence': item.get('evidence') or item.get('value'),
+                'origin': 'recovered_contact_from_payment',
+                'error': None,
+            }
+        item.update(
+            status='unknown', value=None,
+            origin='contact_not_payment_details',
+            error=None,
+        )
+
+
 def collect_explicit_facts(state,text,current=None):
     from app.services.document_scenarios import SCENARIOS
     from app.services.document_case_facts import set_field, DATE, MONEY
@@ -97,6 +156,18 @@ def collect_explicit_facts(state,text,current=None):
         if key in consumed:return
         if key!=current and state['fields'].get(key,{}).get('status')=='filled':return
         if set_field(state,key,value,evidence):consumed.add(key)
+    from app.services.document_source_quotes import source_sentences
+    from app.services.document_case_facts import normalize_contacts
+    for sentence in source_sentences(text):
+        address = re.fullmatch(r'мой\s+(?:почтовый\s+)?адрес\s*:\s*(.+)', sentence, re.I)
+        if address:
+            put('sender_address', address[1].rstrip('.'), sentence)
+        contact = re.fullmatch(r'(?:телефон|электронная почта|контакты)\s*:\s*(.+)', sentence, re.I)
+        if contact:
+            put('contacts', normalize_contacts(contact[1]), sentence)
+        attachment = re.fullmatch(r'(?:к\s+\w+\s+)?(?:я\s+)?(?:приложу|прилагаю)\s+(.+)', sentence, re.I)
+        if attachment:
+            put('attachments', attachment[1].rstrip('.'), sentence)
     author=re.search(r'\b(?:[Яя]\s*[—–,:-]?\s+|[Мм]еня зовут\s+)('+NAME+r')',text)
     if not author and 'consumer' in state.get('scenario', ''):
         # A consumer often identifies their role before their name.  Bind it
@@ -207,22 +278,33 @@ def reuse_personal_signer(state):
     if not state['scenario'].startswith(('pretense_','claim_','complaint_','motion_','labor_','bailiff_')):return
     if 'signature' not in {f.key for f in SCENARIOS[state['scenario']].fields}:return
     person_name=re.sub(r',\s*(?:истец|ответчик)\s*$','',sender.get('value') or '',flags=re.I)
-    if sender.get('status')!='filled' or not re.fullmatch(NAME,person_name):return
+    # An individual entrepreneur is still a natural person for the signature
+    # line.  Keep the legal prefix in the party requisite but sign with the
+    # person's actual three-part name; organizations still require a named
+    # representative and are deliberately not auto-filled.
+    ip_match=re.fullmatch(r'ИП\s+(' + NAME + r')',person_name,flags=re.I)
+    signer_name=ip_match[1] if ip_match else person_name
+    if sender.get('status')!='filled' or not re.fullmatch(NAME,signer_name):return
     context=' '.join([state.get('request',''),*state.get('user_turns',[])])
     if re.search(r'представител|доверенност|от имени|подпишет',context,re.I):return
     signature=fields.get('signature',{})
     if signature.get('status')=='filled' and signature.get('origin')!='personal_author_signature' and not conversational_value(signature.get('value','')):return
-    fields['signature']={'status':'filled','value':person_name,'evidence':sender.get('evidence') or sender['value'],
+    fields['signature']={'status':'filled','value':signer_name,'evidence':sender.get('evidence') or sender['value'],
                          'origin':'personal_author_signature','inputs':['sender']}
 
 
 def repair_saved_dialogue(state):
     """One-time recovery from user evidence; never use assistant examples."""
+    # This role check must run on every sanitisation pass.  New GigaChat
+    # updates can arrive after the one-time legacy repair and can otherwise
+    # reintroduce a phone/email into ``payment_details``.
+    repair_contact_payment_fields(state)
     if state.get('fact_repair_version',0)>=1:return
     from app.services.document_addresses import collect_role_addresses
     from app.services.document_dialogue import conversational_value
     from app.services.document_case_facts import set_field
     fields=state['fields'];request=state.get('request','')
+    from app.services.document_case_facts import DATE
     from app.services.document_export_contract import UNCERTAIN
     attachments=fields.get('attachments',{})
     if UNCERTAIN.search(attachments.get('value') or ''):
@@ -238,6 +320,14 @@ def repair_saved_dialogue(state):
         if item.get('value') and conversational_value(item['value']):
             item.update(status='needs_clarification',value=None,error=None)
     if state['scenario'] in {'pretense_debt_loan','claim_debt_loan'}:
+        agreement=fields.get('agreement',{})
+        if (agreement.get('status')=='filled'
+                and re.search(r'^\s*(?:составь|составить|подготовь|подготовить|нужен|нужна|прошу)\b',
+                              agreement.get('value') or '', re.I)
+                and not re.search(r'(?:№\s*[\w/-]+|\bот\s*'+DATE+r'|расписк\w*)',
+                                  agreement.get('value') or '', re.I)):
+            agreement.update(status='needs_clarification',value=None,error=None,
+                             origin='repaired_request_heading')
         if re.search(r'договор\s+займа\s*№',request,re.I):
             item=fields.get('agreement',{})
             if item.get('value') and not re.search(r'договор|расписк',item['value'],re.I):item.update(status='needs_clarification',value=None)
@@ -247,7 +337,9 @@ def repair_saved_dialogue(state):
         if item.get('value') and re.search(r'на личные нужды|наверное',item['value'],re.I):item.update(status='needs_clarification',value=None)
         item=fields.get('payments',{})
         if item.get('value') and re.fullmatch(r'на карту|банковским переводом',item['value'],re.I):item.update(status='needs_clarification',value=None)
-        collect_explicit_facts(state,request)
+        for source in dict.fromkeys([request, *state.get('user_turns', [])]):
+            if source:
+                collect_explicit_facts(state,source)
         from app.services.document_formula_intake import synchronize_formula_plan
         if not state.get('calculation_plan'):synchronize_formula_plan(state,request)
     for text in state.get('user_turns',[]):collect_role_addresses(state,text)

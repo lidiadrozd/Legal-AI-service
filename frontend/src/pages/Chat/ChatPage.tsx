@@ -44,7 +44,6 @@ const InterviewStatus = styled.div`
   text-align: center;
   flex-shrink: 0;
   small { display: block; margin-top: 4px; color: var(--color-text-secondary); }
-  button { margin-top: 8px; cursor: pointer; }
   @media (max-width: 600px) {
     width: calc(100% - 24px);
     margin: 8px 12px 0;
@@ -85,6 +84,30 @@ const DocsBarHint = styled.span`
   color: var(--color-text-tertiary);
   font-size: 12px;
   font-weight: 400;
+`;
+
+const ManualFillArea = styled.div`
+  display: flex;
+  justify-content: flex-end;
+  margin: 0 24px 8px;
+  flex-shrink: 0;
+`;
+
+const ManualFillButton = styled.button`
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  padding: 7px 12px;
+  background: var(--color-surface-card);
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color var(--transition-fast), color var(--transition-fast), background var(--transition-fast);
+  &:hover {
+    border-color: var(--color-primary);
+    color: var(--color-primary);
+    background: var(--color-primary-muted);
+  }
+  &:disabled { opacity: 0.45; cursor: not-allowed; }
 `;
 
 export default function ChatPage() {
@@ -308,7 +331,9 @@ export default function ChatPage() {
             <button type="button" disabled={isExporting || isStreaming} onClick={exportInterview}>
               {isExporting ? 'Подготовка файла…' : hasTextPackage ? 'Скачать черновик' : 'Скачать черновую структуру'}
             </button>
-          ) : 'Заполняем документ — по одному вопросу. Можно попросить пояснение или ответить «не знаю».'}
+          ) : (
+            <div>Заполняем документ — по одному вопросу. Можно попросить пояснение или ответить «не знаю».</div>
+          )}
           <small>{unsupportedForm ? 'Можно выбрать поддерживаемую форму или написать «консультация».' : hasTextPackage
             ? 'Шаблон подготовлен по открытым источникам. Перед использованием нужна проверка юристом.'
             : 'Подбираем подходящий шаблон.'}</small>
@@ -317,6 +342,17 @@ export default function ChatPage() {
       <WindowWrap>
         <ChatWindow onSuggestionClick={handleSuggestion} />
       </WindowWrap>
+      {interviewPhase && interviewPhase !== 'ready' && interviewPhase !== 'cancelled' && !unsupportedForm && (
+        <ManualFillArea>
+          <ManualFillButton
+            type="button"
+            disabled={isStreaming || isExporting}
+            onClick={() => void handleSend('Заполнить самостоятельно')}
+          >
+            Заполнить самостоятельно
+          </ManualFillButton>
+        </ManualFillArea>
+      )}
       <DocsBar to={documentsHref}>
         <FileText size={18} aria-hidden />
         <span>
@@ -329,7 +365,10 @@ export default function ChatPage() {
           </DocsBarHint>
         </span>
       </DocsBar>
-      <MessageInput onSend={handleSend} onStopStreaming={cancel} />
+      <MessageInput
+        onSend={handleSend}
+        onStopStreaming={cancel}
+      />
     </Wrapper>
   );
 }

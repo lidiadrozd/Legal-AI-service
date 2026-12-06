@@ -50,6 +50,39 @@ def facts_digest(fields):
     return hashlib.sha256(json.dumps(raw, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
+def source_bound_draft(state):
+    """Build a safe draft from already formal facts when the editor is down.
+
+    This is deliberately narrower than editorial generation: it never rewrites
+    a conversational answer and never invents a legal conclusion.  It only
+    accepts the same source-preserving candidate that the editorial validator
+    would accept, so a temporary GigaChat outage cannot block an otherwise
+    complete document.
+    """
+    result = deepcopy(state)
+    edits = {}
+    from app.services.document_editorial_grammar import formal_source_candidate
+    for key in narrative_keys(result):
+        source = str(result['fields'][key].get('value') or '').strip()
+        candidate = formal_source_candidate(source)
+        if not (
+            candidate.strip()
+            and formal_text(candidate)
+            and validate_edit(candidate, source)
+            and not adds_request(key, candidate, source)
+            and not conversational_value(candidate)
+        ):
+            return None
+        edits[key] = candidate[:1].upper() + candidate[1:] if candidate[:1].isalpha() else candidate
+    result.update(
+        draft_fields=edits,
+        draft_digest=facts_digest(result['fields']),
+        draft_version=EDITOR_VERSION,
+        draft_error=None,
+    )
+    return result, TokenUsage(0, 0, 0, False)
+
+
 def narrative_keys(state):
     from app.services.document_case_composition import uses_case_composer
     if uses_case_composer(state):
@@ -121,6 +154,26 @@ def _protect_numbers(source):
 def validate_edit(text, source):
     if not text.strip() or conversational_value(text): return False
     if not formal_text(text): return False
+    # A formal-sounding sentence is not enough when it has discarded the
+    # meaning of a short source such as «семейных нужд» or «отказалась от
+    # замены».  Keep at least one substantive lexical anchor from a source
+    # containing two or more such words; otherwise the source-bound fallback
+    # below can preserve the verified fact instead of accepting boilerplate
+    # like «Редакция не подтверждена».
+    stopwords = {
+        'этот', 'этой', 'это', 'быть', 'был', 'была', 'были', 'есть', 'мне',
+        'мной', 'мною', 'меня', 'моя', 'моё', 'моей', 'мои', 'мой', 'для',
+        'при', 'после', 'перед', 'через', 'между', 'также', 'только', 'лишь',
+        'рублей', 'рубля', 'рубль', 'день', 'дней', 'дата', 'сумма', 'срок',
+        'требую', 'прошу', 'сообщил', 'сообщила', 'указан', 'указана',
+    }
+    source_words = {
+        word for word in re.findall(r'[A-Za-zА-Яа-яЁё]{4,}', source.lower())
+        if word not in stopwords
+    }
+    edited_words = set(re.findall(r'[A-Za-zА-Яа-яЁё]{4,}', text.lower()))
+    if len(source_words) >= 2 and not source_words.intersection(edited_words):
+        return False
     if re.search(r'\bмеся\b',text,re.I) and not re.search(r'\bмеся\b',source,re.I): return False
     # Preserve the narrator rather than allowing an inferred grammatical
     # gender to replace the user's first-person statement.
@@ -177,11 +230,48 @@ def canonical_editorial(key, source, scenario):
     never completion of missing facts or inferred causes/consequences.
     """
     text = source.strip().rstrip(".")
+    if 'consumer' in scenario:
+        # Consumer templates already contain the grammatical wrapper around
+        # these slots.  Keep the conversion local and source-bound: a phrase
+        # field receives a phrase, while the standalone purchase block
+        # receives one complete paragraph.  This also repairs legacy cached
+        # edits such as ``Оплата подтверждается ...`` or ``товара`` without
+        # asking the user to repeat the facts.
+        from app.services.document_consumer_facts import (
+            consumer_purchase_sentence,
+            consumer_status_fragment,
+            payment_evidence_fragment,
+        )
+        if key == 'purchase':
+            if (candidate := consumer_purchase_sentence(source)):
+                # Continue through the existing one-sentence editorial rule,
+                # which normalizes a simple «купила ... за ...» phrase while
+                # the consumer splitter has already removed unrelated events.
+                text = candidate.rstrip('.')
+        elif key == 'consumer_status':
+            if (candidate := consumer_status_fragment(source)):
+                return candidate
+        elif key == 'payment_evidence':
+            if (candidate := payment_evidence_fragment(source)):
+                return candidate
     if key == 'requests' and 'consumer' in scenario:
         from app.services.document_editorial_grammar import clarify_consumer_wording
         formal = clarify_consumer_wording(key, text)
         if formal != text:
             return formal + '.'
+    if key == 'requests' and scenario.startswith('pretense_debt_'):
+        # A short answer such as «оплатит 100 000 руб» is a source-bound
+        # requirement, not a sentence to copy verbatim.  Normalize only the
+        # grammatical form and preserve the stated amount and exclusions.
+        money = r'\d{1,3}(?:[ \u00a0]\d{3})*(?:[.,]\d{1,2})?\s*(?:руб(?:\.?|лей|ля|ль)?|₽)'
+        match = re.fullmatch(
+            r'(?:требую\s+|прошу\s+|пусть\s+)?(?:оплатить|оплатит|выплатить|выплатит)\s+(' + money + r')',
+            text, re.I)
+        if match:
+            return 'Требую оплатить задолженность в размере ' + match[1] + '.'
+        match = re.fullmatch(r'(?:требую\s+)?оплатить\s+(' + money + r')', text, re.I)
+        if match:
+            return 'Требую оплатить задолженность в размере ' + match[1] + '.'
     if key=='additional_claims' and re.fullmatch(r'Других требований нет',text,re.I):return 'Другие требования не заявляются.'
     if key in {'payment','payment_details'} and re.fullmatch(r'Банковским переводом(?: на сч[её]т)?[,;]?\s*реквизиты (?:сообщу|будут сообщены) отдельно',text,re.I):return 'Банковским переводом; реквизиты будут сообщены отдельно.'
     if key=='deposit_terms':
@@ -225,6 +315,41 @@ def canonical_editorial(key, source, scenario):
     if key=='copy_notice' and re.fullmatch(r'Копию\s+(?:апелляционной\s+)?жалобы\s+(?:истцу|ответчику|участникам(?:\s+дела)?)\s+(?:ещ[её]\s+)?не\s+(?:направлял[аи]?|отправлял[аи]?|направил[аи]?|отправил[аи]?)',text,re.I):
         return text[:1].upper()+text[1:]+'.'
     if key=='agreement' and re.fullmatch(r'(?:письменный\s+)?договор\s+займа\s*№\s*[\w/-]+(?:\. За[её]м беспроцентный)?',text,re.I):return 'Основание обязательства — '+text[:1].lower()+text[1:]+'.'
+    if key == 'agreement' and scenario in {'pretense_rent_deposit', 'claim_rent_deposit'}:
+        # A legacy/editorial answer sometimes copies the document title into
+        # the agreement slot: «Требование о возврате ... № 21/25».  The title
+        # is not the obligation.  Keep the explicitly stated number, but put
+        # it back into a proper agreement sentence.
+        title_echo = re.fullmatch(
+            r'требование\s+о\s+возврате\s+обеспечительного\s+плат[её]жа\s+по\s+договору\s+найма'
+            r'(?:\s*№\s*([\w/-]+))?',
+            text.rstrip(' .'),
+            re.I,
+        )
+        if title_echo:
+            number = f' № {title_echo[1]}' if title_echo[1] else ''
+            return f'Договор найма{number}.'
+    if key == 'agreement' and scenario == 'pretense_tourism_refund':
+        # The agreement slot is a reference, not a place for the editor to
+        # repeat the parties' addresses and the whole chronology. Keep the
+        # contract type, number and explicitly stated date only.
+        reference = re.search(
+            r'\b(?P<label>договор(?:\s+реализации\s+туристского\s+продукта|'
+            r'\s+найма|\s+займа|\s+оказания\s+услуг|\s+подряда|\s+поставки)?)'
+            r'\s*№\s*(?P<number>[\w/-]+)'
+            r'(?:\s+(?P<verb>заключ[её]н\w*|подписан\w*|оформлен\w*)\s*'
+            r'(?P<date>\d{1,2}[./]\d{1,2}[./]\d{2,4})|'
+            r'\s+от\s+(?P<date_from>\d{1,2}[./]\d{1,2}[./]\d{2,4}))?',
+            text, re.I,
+        )
+        if reference:
+            label = reference['label'].strip()
+            number = reference['number']
+            if reference['date']:
+                return f'{label[:1].upper() + label[1:]} № {number} заключён {reference["date"]}.'
+            if reference['date_from']:
+                return f'{label[:1].upper() + label[1:]} № {number} от {reference["date_from"]}.'
+            return f'{label[:1].upper() + label[1:]} № {number}.'
     if key == 'consumer_status' and re.fullmatch(r'(?:для\s+)?(личных|семейных|домашних)', text, re.I):
         return text.casefold().removeprefix('для ') + ' нужд'
     if key=='consumer_status' and re.fullmatch(r'(?:для\s+)?хранени[ея]\s+продуктов',text,re.I):return 'хранения продуктов'
@@ -345,6 +470,12 @@ def canonical_editorial(key, source, scenario):
             else:
                 interval = count + (" месяца" if number % 10 == 1 and number % 100 != 11 else " месяцев")
             return "в течение " + interval + " со дня получения настоящей претензии"
+        if re.fullmatch(
+            r"(?:до|с)\s+\d{1,2}(?:[.]\d{1,2}[.]\d{2,4}|\s+(?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)(?:\s+\d{4}(?:\s+года)?)?)",
+            text, re.I):
+            # Do not infer a missing year.  The source-bound value remains
+            # exactly the user's deadline, with only sentence capitalization.
+            return text[:1].upper() + text[1:] + "."
         if re.fullmatch(r"(?:до )?\d{1,2} [а-я]+ \d{4}(?: года)?", text, re.I):
             return text[:1].upper() + text[1:] + "."
     if key == "transfer" and re.fullmatch(
@@ -500,23 +631,28 @@ async def prepare_document_draft(state, client):
     usages = [usage for _, _, items, _ in completed for usage in items]
     check_keys = [key for key, _, _, canonical in completed if not canonical]
     # A model can spoil an already formal source. A rejected edit is not a
-    # reason to withhold that source indefinitely: the independent style and
-    # meaning reviewer must explicitly approve the untouched source instead.
-    # No network failure or unreviewed colloquial paragraph bypasses this gate.
+    # reason to withhold that source indefinitely: the source-bound candidate
+    # has already passed the same fact-preserving checks used for an accepted
+    # model edit. Keep it as a verified fallback; do not send the unchanged
+    # user text through a second model whose only result can be another false
+    # rejection. Colloquial or ambiguous text still goes through the reviewer.
+    source_fallback_keys = set()
     for key, value in zip(keys, results):
         source = original[key].strip()
         from app.services.document_editorial_grammar import formal_source_candidate
         candidate=formal_source_candidate(source)
-        if (isinstance(value, ValueError) and formal_text(candidate)
+        if (isinstance(value, (ValueError, RuntimeError)) and formal_text(candidate)
                 and validate_edit(candidate,source) and not adds_request(key,candidate,source)
-                and not conversational_value(candidate) and candidate[:1].isalpha()):
+                and not conversational_value(candidate) and candidate.strip()):
             # Lowercase input is not a semantic defect. Sentence casing may be
-            # fixed locally before the independent reviewer assesses its style.
+            # fixed locally before the source-bound fallback is stored.
             edits[key] = candidate[:1].upper() + candidate[1:]
-            check_keys.append(key)
+            source_fallback_keys.add(key)
             failed_keys.remove(key)
     for key, text, _, canonical in completed:
         if canonical: cache[key] = {"digest": editorial_digest(result["scenario"], key, original[key]), "text": text}
+    for key in source_fallback_keys:
+        cache[key] = {"digest": editorial_digest(result["scenario"], key, original[key]), "text": edits[key]}
     if not check_keys:
         if failed_keys:
             if any(isinstance(v, RuntimeError) for v in results):
@@ -565,6 +701,15 @@ def presentation_fields(state):
         for key, text in state.get("draft_fields", {}).items():
             if key in fields and fields[key].get("status") == "filled":
                 fields[key]["value"] = repair_editorial_surface(key,fields[key]['value'],text)
+    # Old chats may carry a questionnaire/legacy package and therefore bypass
+    # the clause-form composer.  The final export contract must still repair
+    # role drift and repeated service-debt wording before either text or DOCX
+    # rendering sees the fields.
+    from app.services.document_explicit_facts import repair_contact_payment_fields
+    repair_contact_payment_fields({'fields': fields})
+    if state.get('scenario') == 'pretense_debt_services':
+        from app.services.document_form_composition import _normalize_debt_services_editorial
+        _normalize_debt_services_editorial(state, fields)
     if fields.get("agreement", {}).get("status") == "filled":
         from app.services.document_quality import clean_agreement
         fields["agreement"]["value"] = clean_agreement(fields["agreement"]["value"])

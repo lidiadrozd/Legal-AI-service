@@ -66,6 +66,7 @@ SCOPES = {
     'claim_consumer_defective_goods': r'товар|покуп|купил|продав|магазин|продукт|телефон|ноутбук|диван|мебел|шкаф|кресл|матрас|стол|стул|кухн',
     'claim_consumer_late_delivery': r'достав|предоплат|не (?:привез|прислал|получ)|срок.{0,20}(?:передач|товар|диван|мебел|шкаф|кресл|матрас|стол|стул|кухн)',
     'consumer_defective_service': r'услуг|ремонт|подряд|работ|химчистк',
+    'pretense_tourism_refund': r'туроператор|турагент|туристическ\w*|тур\w*|пут[её]вк\w*',
     # A request against a managing organisation often names the claim before
     # it describes the particular damage event.  Do not reject that supported
     # form solely for using the usual wording "взыскать ущерб".

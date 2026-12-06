@@ -1116,7 +1116,7 @@
     "review_status": "requires_current_law_and_field_mapping_review",
     "document_kind": "claim",
     "material_type": "blank_form",
-    "scenarios": [],
+    "scenarios": ["pretense_tourism_refund"],
     "executable": false,
     "mapping_note": "Только справочная структура; действующие нормы и условия проверяются отдельно. Автозаполнение выполняется по собственной версии схемы."
   },

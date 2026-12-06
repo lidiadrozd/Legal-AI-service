@@ -14,7 +14,7 @@ _DAMAGE_OBJECT = (
 
 def _protect_abbreviations(value):
     return re.sub(
-        r"\b(г|д|кв|ул|пр|пер|стр|корп|т\.\s*д)\.",
+        r"\b(г|д|кв|ул|пр|пер|стр|корп|обл|р-н|пос|наб|просп|пл|им|т\.\s*д)\.",
         lambda item: item[1] + "\uFFF0",
         value,
         flags=re.I,
@@ -345,7 +345,7 @@ def prepare_form_intake(state):
 def collect_form_turn(state,text,current):
     if not uses_form_composer(state):return set()
     from app.services.document_scenarios import SCENARIOS
-    from app.services.document_case_facts import set_field,collect_case_turn,normalize_contacts,MONTH,MONEY,DATE,NEGATIVE
+    from app.services.document_case_facts import set_field,collect_case_turn,normalize_contacts,MONTH,MONEY,DATE,NEGATIVE,absence_reply
     from app.services.document_money_tokens import find_money_quotes
     specs={f.key:f for f in SCENARIOS[state['scenario']].fields};consumed=set()
     def put(key,value,evidence,status='filled'):
@@ -353,6 +353,13 @@ def collect_form_turn(state,text,current):
         # An answer to another question cannot silently overwrite an earlier
         # sum or party. Explicit corrections have a separate workflow.
         if key!=current and existing.get('status')=='filled':return
+        if (key == current and 'consumer' in state.get('scenario', '')
+                and status == 'filled'
+                and preserve_richer_consumer_value(key, existing, value)):
+            # A short answer to a repeated question confirms the earlier
+            # source-bound narrative; it is not permission to discard order
+            # numbers, dates, prices or payment context already extracted.
+            return
         if key in specs and set_field(state,key,value,evidence,status):
             consumed.add(key);state['fields'][key]['source_field']=current
     if state['scenario']=='appeal_civil' and state['fields'].get('grounds',{}).get('status')!='filled':
@@ -360,8 +367,14 @@ def collect_form_turn(state,text,current):
             sentence=_narrative_sentence(source,r'суд\w*.{0,60}взыск\w*.{0,50}(?:долг|задолжен)')
             if sentence and re.search(r'хотя|не уч[её]л|без уч[её]та',sentence,re.I) and re.search(r'вернул|погасил|оплатил|плат[её]ж',sentence,re.I):
                 put('grounds',sentence,sentence)
-    from app.services.document_consumer_facts import collect_consumer_facts
+    from app.services.document_consumer_facts import (
+        collect_consumer_facts,
+        enforce_consumer_paid_amount,
+        preserve_richer_consumer_value,
+    )
     collect_consumer_facts(state, text, put)
+    if enforce_consumer_paid_amount(state, text):
+        consumed.add('amount')
     from app.services.document_contract_facts import collect_contract_turn
     contract_fields = collect_contract_turn(state, text, current)
     consumed.update(contract_fields)
@@ -370,6 +383,15 @@ def collect_form_turn(state,text,current):
     # before the generic single-field fallback can put the entire chronology
     # into the short ``property`` phrase slot.
     if _collect_damage_property_narrative(state,text,current,put):
+        return consumed
+    # Evidence lists are direct source facts, not a prose question for the
+    # model. Accept a compact list such as «чек, заказ, акт, фото и
+    # переписка» in the active evidence/attachments slot so the controller
+    # does not ask for the same list again.
+    if (current in {'defect_evidence', 'payment_evidence', 'attachments', 'evidence', 'expense_proof'}
+            and not absence_reply(text) and '?' not in text
+            and re.search(r'\b(?:чек\w*|заказ\w*|акт\w*|фото\w*|видео\w*|переписк\w*|договор\w*|квитанц\w*|плат[её]ж\w*|уведомлен\w*)\b', text, re.I)):
+        put(current, text.strip().rstrip('.'), text)
         return consumed
     # A reference is a typed date and number, even if entered without the word
     # «договор». Never require the user to rewrite it as a legal sentence.
@@ -449,7 +471,7 @@ def collect_form_turn(state,text,current):
         document=re.search(r'(?:получил[аи]?|имеется|есть)\s+(.+?)(?:\s+и\s+(?:хочу|прошу)|[.!?]|$)',source,re.I)
         if subject:put('case_subject',subject[1].strip(),subject[0])
         if document:put('documents',document[1].strip(),document[0])
-    if state['scenario'].startswith('pretense_consumer_') and current=='facts' and re.search(r'обращал|писал',text,re.I) and re.search(r'не ответил|ответа (?:нет|не)|без ответа',text,re.I):
+    if 'consumer' in state['scenario'] and current=='facts' and re.search(r'обращал|писал',text,re.I) and re.search(r'не ответил|ответа (?:нет|не)|без ответа',text,re.I):
         put('seller_response',text,text)
     if state['scenario']=='contract_employment' and current=='leave_context':
         put(current,text,text)
@@ -486,6 +508,11 @@ def collect_form_turn(state,text,current):
     if current in optional_absences and NEGATIVE.fullmatch(text.strip()):
         # Retain a literal negative where it has legal meaning; omit only an
         # explicitly absent optional section, not a mandatory factual answer.
+        existing=state['fields'].get(current,{})
+        if existing.get('status') == 'filled' and existing.get('value'):
+            # «никаких/нет» after a dense answer means «новых сведений нет»;
+            # it is not an implicit correction that may erase the ledger.
+            return consumed
         if current in {'assistance','existing_support','previous_writ','claims'}:put(current,text,text)
         else:put(current,None,text,'not_applicable')
         return consumed

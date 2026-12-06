@@ -15,9 +15,10 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt
 from lxml import etree
-from app.services.document_dialogue import is_manual_blank
 from app.services.document_template_library import (
-    TEMPLATE_ROOT, format_template_fields, missing_data_placeholder, strip_template_label_echo,
+    TEMPLATE_ROOT, format_template_fields, missing_data_placeholder,
+    strip_template_label_echo, normalize_template_slot_case,
+    export_placeholder_blank, _PHRASE_AFTER_LABEL_FIELDS,
 )
 
 ASSET_ROOT = TEMPLATE_ROOT.parent / 'assets'
@@ -71,7 +72,10 @@ def _value(key, values, schema, specs):
     if form == 'requisite': return _requisite(value)
     if form == 'phrase': return value.rstrip('.')
     if form == 'sentence':
-        value = value[:1].upper() + value[1:]
+        # Standalone sentence controls receive a capital; inline controls are
+        # normalised after the literal template prefix is inspected.
+        if key not in _PHRASE_AFTER_LABEL_FIELDS:
+            value = value[:1].upper() + value[1:]
         if value.endswith('.'): value=value.rstrip('.')+'.'
         return value if value.endswith(('.', '!', '?')) else value + '.'
     return value
@@ -119,6 +123,54 @@ def _literal_prefix_before_control(control):
         parts.append(''.join(sibling.xpath('.//w:t/text()',namespaces=NS)))
         sibling=sibling.getprevious()
     return ''.join(reversed(parts))
+
+
+def _run_text(run):
+    return ''.join(run.xpath('.//w:t/text()', namespaces=NS))
+
+
+def _replace_run_text(run, value):
+    nodes = run.xpath('.//w:t', namespaces=NS)
+    if not nodes:
+        return
+    nodes[0].text = value
+    for node in nodes[1:]:
+        parent = node.getparent()
+        if parent is not None:
+            parent.remove(node)
+
+
+def _remove_manual_blank_control(control):
+    """Remove a deferred field and its fixed label from an OOXML paragraph."""
+    paragraph = control.getparent()
+    if paragraph is None or paragraph.tag != '{' + W + '}p':
+        return
+    controls = paragraph.xpath('./w:sdt', namespaces=NS)
+    if len(controls) <= 1:
+        parent = paragraph.getparent()
+        if parent is not None:
+            parent.remove(paragraph)
+        return
+
+    previous = control.getprevious()
+    while previous is not None and previous.tag != '{' + W + '}sdt':
+        current = previous
+        previous = previous.getprevious()
+        if current.tag == '{' + W + '}r':
+            text = _run_text(current)
+            boundary = max(text.rfind('.'), text.rfind('!'), text.rfind('?'), text.rfind('\n'))
+            if boundary >= 0:
+                _replace_run_text(current, text[:boundary + 1])
+            else:
+                paragraph.remove(current)
+            break
+
+    following = control.getnext()
+    while following is not None and following.tag != '{' + W + '}sdt':
+        current = following
+        following = following.getnext()
+        paragraph.remove(current)
+    paragraph.remove(control)
 
 
 def _write_paragraphs(control, value, rule):
@@ -182,12 +234,13 @@ def _condition(name, fields, schema, control):
     stored = fields.get(rule['field'], {})
     if rule.get('unknown'): return stored.get('status') != 'filled'
     if stored.get('status') != 'filled':
-        # Only a slot conditional on its own presence is a manual blank.
-        # Value-dependent branches would assert unconfirmed facts.
-        return (is_manual_blank(stored)
-                and rule.get('value') is None and rule.get('values') is None
-                and any(_tag(slot) == 'field:' + rule['field']
-                        for slot in control.xpath('.//w:sdt', namespaces=NS)))
+        # Preserve an explicitly unresolved slot in the DOCX as a visible
+        # missing-data marker.  Ordinary optional unknown facts remain omitted.
+        return (
+            export_placeholder_blank(stored)
+            and rule.get('value') is None
+            and rule.get('values') is None
+        )
     if rule.get('values') is not None: return stored.get('value') in rule['values']
     return rule.get('value') is None or stored.get('value') == rule['value']
 
@@ -298,7 +351,9 @@ def fill_docx_template(package, scenario, fields, *, prefix=()):
                         # in render_package_blocks, so a model echo such as
                         # "Исполнение обязательств: ..." was duplicated in
                         # the downloaded Word file.
-                        value=strip_template_label_echo(value,_literal_prefix_before_control(control))
+                        prefix_text = _literal_prefix_before_control(control)
+                        value = strip_template_label_echo(value, prefix_text)
+                        value = normalize_template_slot_case(key, value, prefix_text)
                         if rule.get('paragraph_number') or rule.get('paragraph_section') or rule.get('paragraph_lines'):
                             _write_paragraphs(control,value,rule)
                         else: _write_inline(control,value)

@@ -280,7 +280,7 @@ def _derivation_is_supported(state: dict, fields: dict, key: str, item: dict) ->
         amount = fields.get('amount', {})
         sources = _user_sources(state)
         original_quotes = [q for q in _source_values(item) if _quote_is_linked(sources, q)]
-        if (not state.get('scenario', '').startswith('pretense_consumer_') or not original
+        if ('consumer' not in state.get('scenario', '') or not original
                 or key not in {'requests', 'purchase', 'facts', 'payment_evidence'}
                 or amount.get('status') != 'filled' or not _value_supported('text', key, original, original_quotes)):
             return False
@@ -316,7 +316,13 @@ def _derivation_is_supported(state: dict, fields: dict, key: str, item: dict) ->
             if any(_single_amount(entry.get('evidence')) != entry['amount']
                    for entry in payments if entry.get('edited')):
                 return False
-            return _loan_values(loan).get(key) == item.get('value')
+            expected = _loan_values(loan).get(key)
+            # Presentation composition may remove a terminal full stop from a
+            # phrase before the DOCX renderer receives it.  That is wording
+            # normalization, not a change to the audited repayment facts.
+            return bool(expected) and re.sub(r'[.!?\s]+$', '', expected) == re.sub(
+                r'[.!?\s]+$', '', str(item.get('value') or '')
+            )
         if key == "amount":
             balance = Decimal(loan["principal"]) - sum((Decimal(p["amount"]) for p in payments), Decimal(0))
             return balance in _money_values(str(item.get("value") or ""))

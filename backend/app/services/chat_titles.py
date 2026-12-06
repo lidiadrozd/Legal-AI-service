@@ -20,6 +20,7 @@ def suggest_chat_title(state=None, text=''):
         'contract_employment':'Трудовой договор','motion_attach':'Приобщение документов',
         'motion_order_objection':'Возражения на судебный приказ',
         'pretense_consumer_late_delivery':'Претензия о возврате оплаты',
+        'pretense_tourism_refund':'Претензия туроператору о возврате денег',
         'pretense_consumer_defective_goods':'Претензия о недостатках товара',
         'pretense_consumer_defective_service':'Претензия о качестве услуги',
         'claim_debt_services':'Иск о взыскании оплаты за услуги',

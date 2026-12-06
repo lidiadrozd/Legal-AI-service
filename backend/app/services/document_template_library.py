@@ -14,11 +14,38 @@ from app.services.document_dialogue import is_manual_blank
 
 TEMPLATE_ROOT = Path(__file__).resolve().parents[1] / "templates" / "documents"
 PLACEHOLDER = re.compile(r"\{\{([a-z_]+)\}\}")
+_SILENT_MISSING_FIELDS = {'fee', 'calculation', 'claim_price', 'legal_basis', 'jurisdiction'}
+# These slots may be either a standalone sentence/paragraph or a continuation
+# after a trusted label ending in a colon.  Capitalization is decided at the
+# render position, not while the field is stored: a standalone «Договор ...»
+# starts with a capital, while «Основание обязательства: договор ...» starts
+# with a lower-case continuation.
+_PHRASE_AFTER_LABEL_FIELDS = {
+    'payments', 'received_payments', 'defect_evidence',
+    'agreement', 'performance', 'due_date', 'facts',
+    'response_term', 'payment_details', 'payment', 'payment_evidence',
+    'consumer_status', 'service_description',
+}
 
 
 def missing_data_placeholder(label: str) -> str:
     from app.services.document_fact_provenance import missing_data_placeholder as build
     return build(label)
+
+
+def export_placeholder_blank(stored: dict) -> bool:
+    """Whether an unresolved slot must remain visible in the exported text.
+
+    A deliberate ``Заполнить самостоятельно`` answer is still a real state
+    of the document.  It must not disappear silently: the export should show
+    the same explicit ``[ДАННЫЕ ОТСУТСТВУЮТ: ...]`` marker as any other
+    unresolved factual slot.  The contact-repair path uses the same marker
+    after rejecting a phone number from payment requisites.
+    """
+    return (
+        is_manual_blank(stored)
+        or stored.get('origin') == 'contact_not_payment_details'
+    )
 
 
 class TextBlock(BaseModel):
@@ -100,6 +127,13 @@ def format_template_fields(scenario, fields):
                 values[spec.key] = missing_data_placeholder(spec.label)
             continue
         value = stored["value"]
+        # These are service/verification fields.  Their review state belongs
+        # in the interview status, not as a scary internal placeholder in the
+        # user's Word document.
+        if spec.key in _SILENT_MISSING_FIELDS and (
+                stored.get('origin') == 'unverified_draft_slot'
+                or (isinstance(value, str) and value.startswith('[ДАННЫЕ ОТСУТСТВУЮТ:'))):
+            continue
         if spec.key == "attachments":
             value = "\n".join(line[:1].upper() + line[1:] for line in value.splitlines())
         if spec.kind == "money":
@@ -150,12 +184,99 @@ def strip_template_label_echo(value: str, prefix: str) -> str:
     return result
 
 
+def normalize_template_slot_case(key: str, value: str, prefix: str) -> str:
+    """Capitalise a standalone slot and lower-case an inline continuation.
+
+    The same field can be rendered in both layouts.  For example, the loan
+    template has a standalone paragraph after the heading «Основание
+    обязательства», while service templates use
+    «Основание обязательства: {{agreement}}».  A field-level lowercasing rule
+    cannot distinguish those layouts; the literal template prefix can.
+    """
+    if key not in _PHRASE_AFTER_LABEL_FIELDS or not isinstance(value, str):
+        return value
+    if not value.strip() or value.lstrip().startswith('['):
+        return value
+    # A newline is also a paragraph boundary.  Do not make a value lower-case
+    # merely because a heading happens to precede it in the same text block.
+    tail = re.split(r"[.!?\n](?:\s+|$)", str(prefix or ''))[-1].strip()
+    inline = bool(
+        tail
+        and len(tail) <= 240
+        and re.search(r"[A-Za-zА-Яа-яЁё]", tail)
+    )
+    match = re.search(r"[A-Za-zА-Яа-яЁё]", value)
+    if not match:
+        return value
+    char = value[match.start()]
+    replacement = char.lower() if inline else char.upper()
+    return value[:match.start()] + replacement + value[match.end():]
+
+
+def _dedupe_rendered_blocks(paragraphs: list[dict]) -> list[dict]:
+    """Remove exact sentence repeats across rendered factual blocks.
+
+    Dense answers can leave the same source sentence in two structured slots.
+    The template then prints it twice even though each slot is individually
+    valid.  Keep the first occurrence in document order; do not merge similar
+    sentences or touch headings, addressee data, signatures, or attachments.
+    """
+    from app.services.document_source_quotes import source_sentences
+
+    seen = set()
+    result = []
+    for block in paragraphs:
+        role = block.get('role', 'body')
+        text = block.get('text', '')
+        # Operative requests must remain intact even when a fact sentence is
+        # also mentioned in the narrative. Removing a repeated request could
+        # silently change what the document asks the addressee/court to do.
+        if role != 'body' or not text.strip():
+            result.append(block)
+            continue
+        kept = []
+        for sentence in source_sentences(text):
+            normalized = re.sub(r'\s+', ' ', sentence.casefold().replace('ё', 'е')).strip(' .!?')
+            if normalized and len(normalized) >= 18 and normalized in seen:
+                continue
+            if normalized and len(normalized) >= 18:
+                seen.add(normalized)
+            kept.append(sentence)
+        if kept:
+            result.append({**block, 'text': ' '.join(kept)})
+    return result
+
+
 def render_package_blocks(package: dict, scenario, fields: dict, formatted: dict) -> list[dict]:
     labels = {f.key: f.label.lower() for f in scenario.fields}
     intake_only = set(package.get('intake_only_fields', ()))
     intake_only.update(key for key, item in fields.items() if item.get('origin') == 'already_rendered_fact')
     paragraphs = []
     for block in package["blocks"]:
+        block_keys = PLACEHOLDER.findall(block["text"])
+        inactive_keys = {
+            key for key in block_keys
+            if fields.get(key, {}).get('status') == 'not_applicable'
+        }
+        # A wrapper such as ``Товар приобретён для {{consumer_status}}`` has
+        # no useful meaning when the answer was only a duplicated party
+        # declaration.  Do not turn that state into the prose "для Не
+        # применимо"; omit the wrapper altogether.
+        if inactive_keys and set(block_keys).issubset(inactive_keys):
+            continue
+        # When a managed calculation/review field is absent, omit its whole
+        # block instead of exporting an internal placeholder such as
+        # ``[ДАННЫЕ ОТСУТСТВУЮТ: государственная пошлина...]``.
+        silent_missing = {
+            key for key in block_keys
+            if key in _SILENT_MISSING_FIELDS and (
+                fields.get(key, {}).get('status') != 'filled'
+                or fields.get(key, {}).get('origin') == 'unverified_draft_slot'
+                or str(formatted.get(key) or '').startswith('[ДАННЫЕ ОТСУТСТВУЮТ:')
+            )
+        }
+        if silent_missing and set(block_keys).issubset(silent_missing):
+            continue
         # Intake-only answers may steer the conversation, but they are not
         # factual assertions for the final document.  Never let an old asset
         # reintroduce such a field into an exported body.
@@ -164,9 +285,16 @@ def render_package_blocks(package: dict, scenario, fields: dict, formatted: dict
         key = block.get("when_field")
         if key:
             stored = fields.get(key, {})
-            # A manually deferred slot is still editable in the document.
-            show_placeholder = (is_manual_blank(stored)
-                                and key in PLACEHOLDER.findall(block['text']))
+            # Keep an explicit unresolved slot visible.  This is especially
+            # important for a legacy answer such as a phone number entered in
+            # payment requisites: the number is rejected, but the missing
+            # payment details must still be visible to the user.
+            show_placeholder = (
+                stored.get('status') != 'filled'
+                and export_placeholder_blank(stored)
+                and block.get('when_value') is None
+                and block.get('when_values') is None
+            )
             if stored.get('status') != 'filled' and not show_placeholder:
                 continue
             if block.get('when_values') is not None and stored.get('value') not in block['when_values']: continue
@@ -181,12 +309,16 @@ def render_package_blocks(package: dict, scenario, fields: dict, formatted: dict
         if block.get("role") == "title":
             text = text.replace("о оплате", "об оплате")  # Also correct pinned older sessions.
         def substitute(match):
+            if match[1] in silent_missing:
+                return ''
             value = formatted.get(match[1]) or missing_data_placeholder(labels[match[1]])
-            return strip_template_label_echo(value, text[:match.start()])
+            prefix = text[:match.start()]
+            value = strip_template_label_echo(value, prefix)
+            return normalize_template_slot_case(match[1], value, prefix)
         if block.get('role')=='place_date' and '{{place}}' in text and '{{date}}' in text:
             text=re.sub(r'\}\}[ \t]+\{\{','}}\t{{',text)
         rendered = PLACEHOLDER.sub(substitute, text)
         rendered = re.sub(r"\.(?:[ \t]*\.)+", ".", rendered)
         rendered = re.sub(r"([.!?])([ \t]+)([а-яё])", lambda m: m[1] + m[2] + m[3].upper(), rendered)
         paragraphs.append({"role": block.get("role", "body"), "text": rendered})
-    return paragraphs
+    return _dedupe_rendered_blocks(paragraphs)

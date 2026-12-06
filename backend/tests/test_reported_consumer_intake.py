@@ -70,7 +70,7 @@ async def test_kettle_report_keeps_facts_after_partial_extraction(monkeypatch):
     assert all(fields[k]['status'] == 'filled' for k in expected)
     assert not expected.intersection(f.key for f in pending_fields(state))
     assert fields['amount']['value'] == '4790.00'
-    assert fields['amount']['origin'] == 'llm_user_quote'
+    assert fields['amount']['origin'] == 'source_bound_extraction'
     assert not state.get('narrative_conflicts')
 
     failing_editor = SimpleNamespace(chat_completion=AsyncMock(side_effect=RuntimeError('offline')))
@@ -80,7 +80,7 @@ async def test_kettle_report_keeps_facts_after_partial_extraction(monkeypatch):
     body = '\n'.join(p.text for p in Document(BytesIO(draft)).paragraphs)
     for value in ('Терма K17', '3 ноября 2026 года', 'из-под ручки течёт вода', 'Чайник не роняла',
                   'домашнего использования', '10 ноября', 'Продавец предложил ремонт', '1. Чек.', '2. Видео.'):
-        assert value in body, value
+        assert value in body, (value, repr(presented.get('consumer_status', {}).get('value')))
 
 
 @pytest.mark.asyncio
@@ -251,6 +251,156 @@ def test_receipt_question_alone_is_not_evidence():
     assert receipt_evidence('Чек есть?') is None
 
 
+def test_prepaid_amount_is_not_confused_with_total_product_price():
+    from app.services.document_consumer_facts import _preferred_paid_amount
+
+    text = (
+        'Цена товара — 135 000 рублей. Предоплата — 100 000 рублей, '
+        'внесена 12.11.2026 банковской картой через сайт продавца.'
+    )
+    selected = _preferred_paid_amount(text)
+    assert selected['value'] == '100 000 рублей'
+    assert selected['role'] == 'paid'
+
+
+def test_consumer_status_normalizer_extracts_home_purpose_from_purchase_sentence():
+    from app.services.document_consumer_facts import consumer_status_fragment
+
+    source = '3 ноября 2026 года купила для дома электрический чайник «Терма K17» в ООО «Северный дом» за 4 790 рублей.'
+    assert consumer_status_fragment(source) == 'домашнего использования'
+
+
+def test_wrong_model_amount_is_repaired_from_explicit_payment_role():
+    from app.services.document_consumer_facts import enforce_consumer_paid_amount
+
+    state = {
+        'scenario': 'pretense_consumer_late_delivery',
+        'fields': {
+            'amount': {
+                'status': 'filled',
+                'value': '135000.00',
+                'evidence': 'Цена товара — 135 000 рублей.',
+                'origin': 'llm_user_quote',
+            },
+        },
+    }
+    source = (
+        'Цена товара — 135 000 рублей. Предоплата — 100 000 рублей, '
+        'внесена 12.11.2026 банковской картой через сайт продавца.'
+    )
+
+    assert enforce_consumer_paid_amount(state, source)
+    assert state['fields']['amount']['value'] == '100000.00'
+    assert state['fields']['amount']['source_role'] == 'paid'
+    assert state['fields']['amount']['previous_value'] == '135000.00'
+
+
+def test_consumer_template_wrappers_do_not_repeat_editor_text_or_drop_purchase_facts():
+    from app.services.document_form_composition import form_presentation_fields
+    from app.services.document_scenarios import SCENARIOS
+    from app.services.document_template_library import load_text_package
+    from app.services.document_workflow import new_state
+
+    scenario = 'pretense_consumer_late_delivery'
+    narrative = (
+        'Товар: модульный диван «Лофт-3». Заказ № MS-2411-08 от 12.11.2026. '
+        'Цена товара — 135 000 рублей. Предоплата — 100 000 рублей, внесена '
+        '12.11.2026 банковской картой через сайт продавца. Товар приобретался '
+        'для личных, не предпринимательских нужд.'
+    )
+    state = new_state('Составь претензию о нарушении срока доставки товара.')
+    state.update(scenario=scenario, phase='ready', text_package=load_text_package(SCENARIOS[scenario]))
+    state['fields'] = {field.key: {'status': 'unknown', 'value': None} for field in SCENARIOS[scenario].fields}
+    for key, value in {
+        'purchase': 'Приобретённый товар: товара.',
+        'payment_evidence': 'Оплата подтверждается следующими сведениями и документами: Чек и подтверждение оплаты имеются.',
+        'consumer_status': 'Товар приобретался для личных, не предпринимательских нужд.',
+        'amount': '100000.00',
+    }.items():
+        state['fields'][key] = {
+            'status': 'filled', 'value': value, 'original': narrative,
+            'evidence': narrative, 'source_quotes': [narrative],
+        }
+
+    fields = form_presentation_fields(state)
+    assert fields['purchase']['value'].startswith('Заказан модульный диван')
+    assert '135 000 рублей' in fields['purchase']['value']
+    assert '100 000 рублей' in fields['purchase']['value']
+    assert fields['payment_evidence']['value'].startswith('чек и подтверждение оплаты')
+    assert fields['consumer_status']['value'] == 'личных, не предпринимательских нужд'
+    assert 'Оплата подтверждается' not in fields['payment_evidence']['value']
+    assert 'Товар приобретался' not in fields['consumer_status']['value']
+
+
+def test_late_delivery_story_keeps_delivery_chain_and_contact_facts():
+    from io import BytesIO
+    from docx import Document
+    from app.services.document_docx_template import fill_docx_template
+    from app.services.document_form_composition import form_presentation_fields
+    from app.services.document_scenarios import SCENARIOS
+    from app.services.document_template_library import load_text_package
+    from app.services.document_workflow import new_state
+
+    scenario = 'pretense_consumer_late_delivery'
+    narrative = (
+        'Товар: модульный диван «Лофт-3». Заказ № MS-2411-08 от 12.11.2026. '
+        'Цена товара — 135 000 рублей. Предоплата — 100 000 рублей, внесена '
+        '12.11.2026 банковской картой через сайт продавца. Чек и подтверждение '
+        'оплаты имеются. Товар приобретался для личных, не предпринимательских '
+        'нужд. Согласованный срок доставки — не позднее 20.11.2026. По состоянию '
+        'на 26.11.2026 товар не доставлен, новый срок доставки не согласован. '
+        '21.11.2026 и 23.11.2026 я обращалась к продавцу по электронной почте, '
+        'но ответа не получила.'
+    )
+    state = new_state('Составь претензию продавцу о возврате предоплаты.')
+    state.update(scenario=scenario, phase='ready', text_package=load_text_package(SCENARIOS[scenario]))
+    state['fields'] = {field.key: {'status': 'unknown', 'value': None} for field in SCENARIOS[scenario].fields}
+    for key, value in {
+        'purchase': 'Приобретённый товар: товара.',
+        'payment_evidence': 'Оплата подтверждается следующими сведениями и документами: Чек и подтверждение оплаты имеются.',
+        'consumer_status': 'Товар приобретался для личных, не предпринимательских нужд.',
+        'delivery_due': 'не позднее 20.11.2026',
+        'delivery_status': 'По состоянию на 26.11.2026 товар не доставлен, новый срок доставки не согласован.',
+        'facts': narrative,
+        'seller_response': '21.11.2026 и 23.11.2026 я обращалась к продавцу по электронной почте, но ответа не получила.',
+        'amount': '100000.00',
+    }.items():
+        state['fields'][key] = {
+            'status': 'filled', 'value': value, 'original': narrative,
+            'evidence': narrative, 'source_quotes': [narrative],
+        }
+
+    fields = form_presentation_fields(state)
+    assert fields['amount']['value'] == '100000.00'
+    assert fields['delivery_due']['value'] == 'не позднее 20.11.2026'
+    assert '26.11.2026' in fields['delivery_status']['value']
+    assert 'новый срок доставки не согласован' in fields['delivery_status']['value']
+    assert '21.11.2026' in fields['seller_response']['value']
+    assert '23.11.2026' in fields['seller_response']['value']
+    assert 'ответа не получила' in fields['seller_response']['value']
+    assert fields['purchase']['value'].startswith('Заказан модульный диван')
+    assert '135 000 рублей' in fields['purchase']['value']
+    assert '100 000 рублей' in fields['purchase']['value']
+
+    payload = fill_docx_template(state['text_package'], SCENARIOS[scenario], fields)
+    document = Document(BytesIO(payload))
+    body = '\n'.join(paragraph.text for paragraph in document.paragraphs)
+    body += '\n' + '\n'.join(
+        cell.text
+        for table in document.tables
+        for row in table.rows
+        for cell in row.cells
+    )
+    assert 'Приобретённый товар: товара.' not in body
+    assert '135 000 рублей' in body
+    assert '100 000 рублей' in body
+    assert '20.11.2026' in body
+    assert '26.11.2026' in body
+    assert '21.11.2026' in body and '23.11.2026' in body
+    assert 'Оплата подтверждается следующими сведениями и документами: Оплата подтверждается' not in body
+    assert 'Товар приобретён для Товар приобретался' not in body
+
+
 @pytest.mark.asyncio
 async def test_payment_method_survives_manual_card_number_note(monkeypatch):
     monkeypatch.setattr('app.services.document_workflow.get_gigachat_client',
@@ -384,7 +534,7 @@ async def test_download_keeps_one_copy_of_purchase_model_response_and_applicatio
     assert lines[0] == 'ООО «Северный дом»'
     assert text.count('Терма K17') == 1
     assert text.casefold().count('предложил ремонт') == 1
-    assert 'Товар приобретён для домашнего использования.' in lines
+    assert 'Товар приобретён для домашнего использования.' in lines, repr(fields['consumer_status'].get('value'))
     assert '3 ноября 2026 года' in text and '10 ноября' in text
     assert 'Приложу чек и видео.' not in lines
     assert '1. Чек.' in lines and '2. Видео.' in lines

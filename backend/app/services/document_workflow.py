@@ -101,6 +101,11 @@ def normalize_money(raw: str) -> str | None:
 
 def normalize_field(spec, raw: str) -> tuple[str, str | None]:
     value = raw.strip()
+    if spec.key in {'sender', 'recipient', 'seller', 'employer', 'signature', 'counterparty_signature'}:
+        # An adjacent labelled requisite is never part of the party's name.
+        value = re.split(r'[,.;\n]\s*(?:(?:почтовый|юридический)\s+)?(?:адрес|телефон|ИНН|ОГРН)\s*[:—-]',
+                         value, maxsplit=1, flags=re.I)[0].strip()
+        value = re.sub(r'^' + re.escape(spec.label) + r'\s*[:—–-]\s*', '', value, flags=re.I)
     if spec.key in {'sender','recipient','signature','counterparty_signature','termination'}:
         from app.services.document_field_safety import field_value_problem, problem_question
         problem=field_value_problem(spec.key,value)
@@ -113,7 +118,7 @@ def normalize_field(spec, raw: str) -> tuple[str, str | None]:
         from app.services.document_explicit_facts import nominative_name,NAME
         self_name=re.fullmatch(r'(?:Я\s*[—–,:-]?\s+|Меня зовут\s+)('+NAME+r')(,\s*(?:истец|ответчик))?[. ]*',value)
         if self_name:value=self_name[1]+(self_name[2] or '')
-        value=re.sub(r'^(?:Заказчик|Исполнитель|Подрядчик|Наймодатель|Наниматель|Продавец|Покупатель|Займодавец|За[её]мщик|Доверитель|Представитель)\s*[:—–-]\s*','',value,flags=re.I).rstrip(' .')
+        value=re.sub(r'^(?:Заказчик|Исполнитель|Подрядчик|Наймодатель|Наниматель|Продавец|Покупатель|Туроператор|Турагент|Займодавец|За[её]мщик|Доверитель|Представитель)\s*[:—–-]\s*','',value,flags=re.I).rstrip(' .')
         name_with_address=re.match(r'^('+NAME+r')\.\s+Адрес(?:\s+\w+)?\s*:',value)
         if name_with_address:value=name_with_address[1]
         value=nominative_name(value)
@@ -205,6 +210,36 @@ def apply_updates(state: dict, updates: list[FieldUpdate], message: str, *, late
                 patch=patch.model_copy(update={'value':proof[0],'evidence':proof[1]})
         if patch.key not in specs or _evidence_text(patch.evidence) not in _evidence_text(message):
             continue
+        from app.services.document_export_contract import ROLE_FIELDS, role_evidence_allowed
+        active = result.get('last_questions', [])
+        direct = patch.key in active and _evidence_text(patch.evidence) in _evidence_text(
+            latest_message if latest_message is not None else message
+        )
+        if patch.key in {'signature', 'counterparty_signature'} and patch.status == 'filled':
+            # A long narrative often contains a date, phone number or a party
+            # name which the model may incorrectly map to the signature slot.
+            # Accept a bare name only as a direct answer to the signature
+            # question; otherwise require an explicit signature instruction.
+            evidence = f'{patch.value or ""} {patch.evidence}'
+            signature_marker = re.search(
+                r'\b(?:подпись|подпишу|подпишет|подписант)\w*\b', evidence, re.I
+            )
+            bare_name = re.fullmatch(
+                r'[А-ЯЁа-яёA-Za-z-]+(?:\s+[А-ЯЁа-яёA-Za-z-]+){1,3}',
+                (patch.value or '').strip()
+            )
+            if not signature_marker and not (direct and bare_name):
+                continue
+        if (patch.key in {'party_details','sender_details','recipient_details'}
+                and patch.status == 'filled'
+                and not re.search(
+                    r'\b(?:ИНН|ОГРН|СНИЛС|паспорт|дата\s+рождения|место\s+рождения|'
+                    r'место\s+работы|серия\s+и\s+номер|код\s+подразделения|кем\s+выдан)\b',
+                    f'{patch.value or ""} {patch.evidence}', re.I)):
+            # A party identity/address is not an answer to the separate
+            # identifier field.  Reject the mapping before it can suppress a
+            # real question or duplicate the party in the document.
+            continue
         if result.get('scenario')=='power_of_attorney' and patch.key=='attachments':
             if patch.key not in result.get('last_questions',[]) and not re.search(r'приложени[яй]|прилага|приложу|приложить|прикладыва',patch.evidence,re.I):
                 # Documents the representative is to obtain are not already
@@ -216,9 +251,6 @@ def apply_updates(state: dict, updates: list[FieldUpdate], message: str, *, late
             names=re.findall(NAME,patch.value)
             if names and all(name in principals for name in names):
                 continue
-        from app.services.document_export_contract import ROLE_FIELDS, role_evidence_allowed
-        active = result.get('last_questions', [])
-        direct = patch.key in active and _evidence_text(patch.evidence) in _evidence_text(latest_message if latest_message is not None else message)
         if (not semantic_evidence and patch.key in ROLE_FIELDS and active
                 and not role_evidence_allowed(patch.key, patch.evidence, result, direct=direct)):
             continue
@@ -245,7 +277,14 @@ def apply_updates(state: dict, updates: list[FieldUpdate], message: str, *, late
                     from app.services.document_case_facts import set_field
                     set_field(result, patch.key, day, patch.evidence)
                     continue
-            if specs[patch.key].kind != 'choice' and conversational_value(patch.value):
+            negative_fact = bool(re.fullmatch(
+                r'\s*(?:нет|никак(?:их|ого|ой|ие|ое)?|ничего|не было|отсутств(?:ует|уют|овал|овали)?)[.! ]*',
+                patch.value or '', re.I,
+            ))
+            if (specs[patch.key].kind != 'choice' and conversational_value(patch.value)
+                    and not (negative_fact and patch.key in {
+                        'payments', 'claims', 'assistance', 'existing_support', 'previous_writ'
+                    })):
                 continue
             original = patch.value
             if _evidence_text(original) not in _evidence_text(patch.evidence):
@@ -285,7 +324,7 @@ def apply_updates(state: dict, updates: list[FieldUpdate], message: str, *, late
                 if binding not in result.setdefault('answer_bindings', []): result['answer_bindings'].append(binding)
         else:
             # Unknown/inapplicable must be an explicit user decision, not the model's default.
-            if not (leaves_blank(patch.evidence) or re.search(r"не знаю|неизвест|не помню|сомнева|позже|самостоятельно|сам[а]? впиш|не примен|не нужно|не требуется|нет\b|отсутств|не было|без прилож", patch.evidence, re.I)):
+            if not (leaves_blank(patch.evidence) or re.search(r"не знаю|неизвест|не помню|сомнева|позже|самостоятельно|сам[а]? впиш|не примен|не нужно|не требуется|не указыва(?:й|йте|ть)(?:\s+(?:это|эти(?:\s+(?:данные|реквизиты))?|их|данные|реквизиты))?|нет\b|отсутств|не было|без прилож", patch.evidence, re.I)):
                 continue
             from app.services.document_case_facts import invalidate_case_facts
             invalidate_case_facts(result,patch.key)
@@ -528,7 +567,7 @@ def _needs_contextual_fact_capture(scenario, key, message):
     # intake depend on GigaChat and could turn a date confirmation into a new
     # narrative slot.
     if len(source) < 120 and not re.search(
-        r"договор\w*|услуг\w*|работ\w*|оплат\w*|долг\w*|задолж\w*|ущерб\w*|не\s+поступ\w*|не\s+вернул\w*|акт\w*",
+        r"договор\w*|расписк\w*|услуг\w*|работ\w*|оплат\w*|долг\w*|задолж\w*|ущерб\w*|не\s+поступ\w*|не\s+вернул\w*|акт\w*",
         source,
         re.I,
     ):
@@ -659,6 +698,10 @@ async def _capture_contextual_facts(state, scenario, key, message, *, force=Fals
             changed.update(supplement(supplemented, source))
         return (supplemented if changed else state), None
     updated, usage = await extract_narrative(state, scenario, key, message, history_sources=history_sources)
+    if usage is not None and 'consumer' in scenario.key:
+        from app.services.document_consumer_facts import enforce_consumer_paid_amount
+        for source in history_sources if history_sources is not None else [message]:
+            enforce_consumer_paid_amount(updated, source)
     if 'consumer' in scenario.key or scenario.key == 'claim_damage_flood':
         if scenario.key == 'claim_damage_flood':
             from app.services.document_flood_facts import supplement_flood_narrative as supplement
@@ -717,22 +760,33 @@ async def _capture_contextual_facts(state, scenario, key, message, *, force=Fals
 
 
 async def _finish_narrative_turn(state, scenario, key, message, usages, *, history_sources=None):
-    if history_sources is None and ';' in message and ':' in message:
-        from app.services.document_form_intake import collect_form_turn
-        labelled = deepcopy(state)
-        consumed = collect_form_turn(labelled, message, None)
-        if _all_explicit_clauses_captured(labelled, scenario, message, consumed):
-            return await _finish_interview(labelled, usages)
+    updated = deepcopy(state)
+    # Establish a source-bound ledger before asking GigaChat to resolve the
+    # remaining semantic links.  The model then sees the fields that have
+    # already been proven (party labels, addresses, transfer amounts, dates,
+    # payment events) instead of having to rediscover them and accidentally
+    # placing one long quotation into the active field.  ``current=None`` is
+    # intentional: a rich answer must not be copied wholesale into whichever
+    # question happened to be displayed first.
+    from app.services.document_addresses import collect_role_addresses
+    from app.services.document_case_facts import collect_case_turn
+    from app.services.document_explicit_facts import collect_explicit_facts
+    from app.services.document_form_intake import collect_form_turn
+    sources = list(history_sources) if history_sources is not None else [message]
+    for source in sources:
+        collect_role_addresses(updated, source)
+        collect_explicit_facts(updated, source, None)
+        collect_case_turn(updated, source, None)
+        collect_form_turn(updated, source, None)
     updated, usage = await _capture_contextual_facts(
-        state, scenario, key, message, force=True, history_sources=history_sources)
-    if usage is None:
+        updated, scenario, key, message, force=True, history_sources=history_sources)
+    def collect_literal_fields(updated):
         from app.services.document_addresses import collect_role_addresses
         from app.services.document_case_facts import collect_case_turn
         from app.services.document_explicit_facts import collect_explicit_facts
         from app.services.document_form_intake import collect_form_turn
         from app.services.document_source_quotes import source_sentences
 
-        updated = deepcopy(updated)
         for source in history_sources if history_sources is not None else [message]:
             active = key if source == message else None
             previous = deepcopy(updated['fields'])
@@ -771,7 +825,31 @@ async def _finish_narrative_turn(state, scenario, key, message, usages, *, histo
                         updated['fields'][name] = old
                     else:
                         del updated['fields'][name]
-    else:
+    if usage is None:
+        collect_literal_fields(updated)
+    if key == 'purchase' and history_sources is None and 'consumer' in scenario.key:
+        from app.services.document_consumer_facts import complete_purchase_date
+        complete_purchase_date(updated, state['fields'].get(key, {}), message)
+    from app.services.document_source_quotes import source_sentences
+    sources = history_sources if history_sources is not None else [message]
+    statements = [statement for source in sources for statement in source_sentences(source)]
+    def unassigned():
+        ledger = updated.setdefault('statement_ledger', {})
+        for statement in statements:
+            ledger[statement] = [
+                name for name, item in updated['fields'].items()
+                if item.get('status') == 'filled' and item.get('evidence')
+                and item['evidence'] in statement
+            ]
+        # A match within a sentence may account for only one of its facts.
+        # Skip semantic review only for completely consumed scalar answers.
+        return any(not any(
+            updated['fields'][name].get('original') == statement
+            and updated['fields'][name].get('value') == statement
+            for name in ledger[statement]
+        ) or _has_distinct_facts(statement) for statement in statements)
+    unassigned()
+    if usage is not None:
         from app.services.document_case_facts import set_field
         from app.services.document_explicit_facts import RELATIVE_DAYS, stated_document_date
         for source in history_sources if history_sources is not None else [message]:
@@ -805,7 +883,10 @@ def interview_message(state: dict, explanation="") -> str:
     lines = [explanation.strip()] if explanation.strip() else []
     from app.services.document_formula_recovery import pause_for_formula_review
     plan = state.get("calculation_plan") or {}
-    if not plan.get("deferred") or not pending:
+    # Ordinary unanswered template fields have priority over a passive
+    # formula review. A stale tariff or penalty plan must never replace the
+    # next factual question with a technical calculation message.
+    if not pending:
         review = pause_for_formula_review(state)
         if review:
             return "\n\n".join([*lines, review])
@@ -825,11 +906,34 @@ def interview_message(state: dict, explanation="") -> str:
 
 
 async def _structured(client, system, data, schema, *, name="document_interview", description="Структурированный результат опроса", plain_json=False):
-    messages = [{"role": "system", "content": LEGAL_SCOPE_RULES + "\n" + system},
+    extraction = name in {'contextual_template_facts', 'document_missing_facts'}
+    if extraction:
+        from app.services.gigachat_client import CloudRuClient
+        # Cloud.ru implements functions by putting their entire schema in the
+        # prompt. The model can echo it instead of returning an instance.
+        plain_json = plain_json or isinstance(client, CloudRuClient)
+        if name == 'contextual_template_facts':
+            data = {k: v for k, v in data.items() if k not in {'latest_message', 'source_messages'}}
+    allowed_keys = []
+    if extraction and isinstance(data, dict):
+        allowed_keys = [field.get('key') for field in data.get('fields', [])
+                        if isinstance(field, dict) and isinstance(field.get('key'), str)]
+    scoped_system = LEGAL_SCOPE_RULES + "\n" + system
+    if allowed_keys:
+        scoped_system += (
+            "\nВ этом вызове разрешены только ключи полей: "
+            + ", ".join(allowed_keys)
+            + ". Не используй один разрешённый ключ для предложений, относящихся к другим полям. "
+              "Если предложение не отвечает ни одному из этих полей, не добавляй запись."
+        )
+    messages = [{"role": "system", "content": scoped_system},
                 {"role": "user", "content": json.dumps(data, ensure_ascii=False)}]
     if plain_json:
         def shape(spec):
-            if spec.get("type") == "object": return {key: shape(value) for key, value in spec.get("properties", {}).items()}
+            if spec.get("type") == "object":
+                return {key: shape(value) for key, value in spec.get("properties", {}).items()
+                        if not extraction or key in spec.get("required", ())}
+            if spec.get("type") == "integer": return 0
             if spec.get("type") == "boolean": return True
             if spec.get("type") == "array": return [shape(spec['items'])] if spec.get('items') else []
             return ""
@@ -939,6 +1043,10 @@ def sanitize_interview(state):
         if stored.get("status") != "filled" or not value or stored.get("origin") == "verified_rule":
             continue
         spec = next((f for f in SCENARIOS[result['scenario']].fields if f.key == key), None) if result.get('scenario') else None
+        if spec and key in {'sender', 'recipient', 'seller', 'employer', 'signature', 'counterparty_signature'}:
+            normalized, error = normalize_field(spec, value)
+            if not error and normalized != value:
+                stored['value'] = normalized
         if spec and spec.kind == 'choice':
             normalized, error = normalize_field(spec, value)
             # Sanitising an already accepted answer must be observationally
@@ -1170,6 +1278,10 @@ async def _finish_interview(state, usages, explanation=""):
     scenario = SCENARIOS.get(state.get('scenario'))
     user_turns = [str(turn) for turn in state.get('user_turns', []) if isinstance(turn, str) and turn.strip()]
     historical_turns = user_turns[:-1]
+    if state.get('statement_ledger'):
+        from app.services.document_source_quotes import source_sentences
+        historical_turns = [turn for turn in historical_turns
+                            if any(s not in state['statement_ledger'] for s in source_sentences(turn))]
     if scenario and pending_fields(state) and historical_turns:
         if scenario.key == 'claim_damage_flood':
             from app.services.document_flood_facts import supplement_flood_narrative
@@ -1413,12 +1525,40 @@ async def _advance_interview(state: dict, message: str, *, prior_user_turns=None
     from app.services.document_calculation_ledger import is_calculation_request
     calculation_fact_turn = key in {'amount', 'calculation', 'costs', 'litigation_costs', 'penalty_calculation',
                                      'period_payments', 'additional_claims'} and is_calculation_request(message)
+    if calculation_fact_turn and result.get('scenario'):
+        # A request to calculate is not itself a factual value.  If the user
+        # supplied fewer than two explicit monetary components and did not
+        # name a supported legal formula, explain what is still needed instead
+        # of saving the conversational command in ``calculation`` and moving
+        # to an unrelated template question.
+        from app.services.document_calculation_ledger import extract_components
+        from app.services.document_formula_registry import detect_requested_rules
+        components, _ = extract_components(message)
+        requested_rules = detect_requested_rules(result['scenario'], message)
+        if len(components) < 2 and not requested_rules:
+            return await _consult_interview(result, message, key)
     if (result.get('scenario') and result.get('phase') == 'collecting'
             and (not file_request_kind(message) or (key and re.search(r'\bисходны\w*\s+файл\w*', message, re.I)
                  and result['scenario'] in {'contract_services', 'contract_work'}))
-            and not calculation_fact_turn):
+            and not calculation_fact_turn and not leaves_blank(message)):
         scenario = SCENARIOS[result['scenario']]
         if _needs_contextual_fact_capture(scenario, key, message):
+            return await _finish_narrative_turn(result, scenario, key, message, [])
+        # Consumer narrative answers are semantically dense even when they are
+        # short: «диван» and «писала продавцу» can confirm or contradict a
+        # fact already found in the full narrative. Let the contextual
+        # extractor read the whole user history before the local splitter
+        # handles only validation and normalization.
+        active_spec = next((field for field in scenario.fields if field.key == key), None)
+        if (active_spec and active_spec.kind == 'text'
+                and (scenario.key.startswith('pretense_consumer_') or scenario.key == 'claim_damage_flood')
+                and key not in {'contacts', 'goods_category', 'consumer_status', 'payment_evidence',
+                                'payment', 'payment_method', 'payment_details', 'date', 'signature',
+                                'counterparty_signature', 'sender', 'recipient', 'seller'}
+                and not asks_for_help(message)
+                and not is_recall_request(message)
+                and not is_progress_message(message)
+                and not re.search(r'\b(?:исправь|замени|убери|измени)\b', message, re.I)):
             return await _finish_narrative_turn(result, scenario, key, message, [])
     if key == 'payment_evidence' and result.get('scenario'):
         evidence = _saved_receipt_evidence(result)
@@ -1597,6 +1737,16 @@ async def _advance_interview(state: dict, message: str, *, prior_user_turns=None
     usages = []
     if not result.get("scenario"):
         result["document_kind"] = document_kind(result)
+        # Do not let the semantic router turn an unsupported tourism dispute
+        # into the nearest consumer-goods/service form.  Preserve the full
+        # source and report the missing domain template instead of generating
+        # irrelevant questions or a false document.
+        from app.services.document_catalog import unsupported_catalog_subject, catalog_clarification
+        from app.services.document_routing import scope_text
+        if unsupported_catalog_subject(scope_text(result)):
+            result['unsupported_subject'] = True
+            answer = catalog_clarification(result)
+            return _record_reply(result, answer), answer, _usage([])
         if result["document_kind"] == "complaint" and re.search(r"товар|потребител|годност|продукт", result["request"], re.I):
             if re.search(r"роспотребнадзор", message, re.I):
                 result["scenario"] = "complaint_consumer_agency"
@@ -1609,7 +1759,38 @@ async def _advance_interview(state: dict, message: str, *, prior_user_turns=None
         # actual loaded templates from the full conversation.  Local regex
         # routing is only a provider-outage fallback; it must not override a
         # semantic choice (delivery is not automatically late delivery).
-        choice = None if result['document_kind'] in {'claim', 'pretense'} else infer_scenario(result, message)
+        # The catalog matcher is deterministic for high-signal requests (a
+        # named consumer defect, a missed delivery, a specific procedural
+        # motion, etc.).  Use that exact catalog result directly; otherwise
+        # keep the semantic provider in charge of ambiguous claim/pretense
+        # descriptions.  This gives offline intake a real starting point
+        # without turning a single broad keyword into a guessed form.
+        from app.services.document_catalog import infer_catalog_scenario
+        from app.services.document_routing import scope_text
+        local_catalog_choice = infer_catalog_scenario(
+            result['document_kind'], scope_text(result)
+        )
+        semantic_local_choice = infer_scenario(result, scope_text(result))
+        # A loan/receipt request with an explicit subject is already
+        # deterministic enough to start offline.  Keep GigaChat for genuinely
+        # ambiguous claim/pretense routing, but do not spend a provider call on
+        # the high-signal phrase "не вернул ... по расписке".
+        explicit_loan_subject = bool(re.search(
+            r'расписк\w*|договор\w*\s+займ\w*|за[её]м\w*|не\s+вернул\w*\s+.*(?:руб|тыс|долг)',
+            scope_text(result), re.I
+        ))
+        choice = (local_catalog_choice
+                  or (semantic_local_choice if explicit_loan_subject else None)
+                  or (None if result['document_kind'] in {'claim', 'pretense'}
+                      else semantic_local_choice))
+        # A recipient clarification can be resolved locally when the original
+        # request already identifies an expired consumer product.  Do not send
+        # this deterministic continuation to GigaChat merely because the
+        # first turn was intentionally held for the recipient choice.
+        if (not choice and result['document_kind'] == 'pretense'
+                and re.search(r'\b(?:товар|продукт)\b', result.get('request', ''), re.I)
+                and re.search(r'срок\w*\s+годност\w*', result.get('request', ''), re.I)):
+            choice = 'pretense_consumer_defective_goods'
         if result.get("scenario"):
             choice = result["scenario"]
         from app.services.document_routing import requests_service_payment, scenario_has_evidence, scope_text, unavailable_form_message
@@ -1637,10 +1818,14 @@ async def _advance_interview(state: dict, message: str, *, prior_user_turns=None
             return _record_reply(result, answer), answer, _usage(usages)
         description = re.sub(r"претензи\w*|исков\w*|\bиск\b|взыскан\w*|задолжен\w*|долг\w*|руб\w*|тыс\w*|\d+|\b(?:о|об|на|в|по|с|за|и|мне|нужен|нужна|составь|нужно)\b", " ", message.lower())
         if not choice and not service_form and result["document_kind"] in {"claim", "pretense"} and len(description.split()) < 3:
-            # Type is already known. Ask about the transaction, never ask again
-            # whether an explicitly requested pretense is a claim or a pretense.
-            answer = classification_guidance(result)
-            return _record_reply(result, answer), answer, _usage([])
+            # A short request may still contain an unambiguous subject (for
+            # example a loan, rent or service debt).  Let the semantic router
+            # confirm it; if the provider is unavailable, the same local
+            # catalog matcher below can safely continue the intake.  Ask for
+            # more facts only when no subject can be identified at all.
+            if not infer_scenario(result, scope_text(result)):
+                answer = classification_guidance(result)
+                return _record_reply(result, answer), answer, _usage([])
         if not choice:
             if result['document_kind'] in {'contract', 'act', 'receipt', 'authority', 'appeal'}:
                 attempts=result.get('classification_questions',0)
@@ -1671,10 +1856,31 @@ async def _advance_interview(state: dict, message: str, *, prior_user_turns=None
                      "question": {"type": "string"}}, "required": ["scenario", "question"], "additionalProperties": False})
                 usages.append(classification.usage)
                 choice = json.loads(classification.content).get("scenario")
+                # A successful provider call can still contain an empty or
+                # legacy-shaped payload.  Treat that as a routing response
+                # failure, not as an instruction to ask the user again.  Keep
+                # a semantic local fallback only for this malformed result;
+                # an explicit ``unresolved`` from GigaChat remains a real
+                # ambiguity and is not overridden.
+                if choice is None:
+                    fallback = infer_scenario(result, scope_text(result))
+                    if fallback in candidates:
+                        choice = fallback
             except (RuntimeError, TimeoutError, ValueError):
-                if not service_form:
+                # GigaChat is the semantic router, but an outage must not
+                # discard a clearly routable document request.  Use the same
+                # local catalog matcher only as a provider-failure fallback;
+                # while the provider is available its decision remains
+                # authoritative.  This also keeps the factual intake usable
+                # for a long first message when the network is temporarily
+                # unavailable.
+                fallback = infer_scenario(result, scope_text(result))
+                if fallback in candidates:
+                    choice = fallback
+                elif service_form:
+                    choice = service_form
+                else:
                     raise
-                choice = service_form
             if service_form and choice == "unresolved":
                 choice = service_form
             if choice not in candidates: choice = "unresolved"
@@ -1746,7 +1952,16 @@ async def _advance_interview(state: dict, message: str, *, prior_user_turns=None
             partial.update(status="filled", value=partial["value"] + " [год составления]", error=None,
                            unknown_parts=["year"], year_evidence=message)
             return await _finish_interview(result, usages)
-        result = apply_updates(result, [FieldUpdate(key=key, status="unknown", evidence=message)], message)
+        no_section = bool(re.fullmatch(
+            r'\s*(?:нет|никак(?:их|ого|ой|ие|ое)?|ничего|не\s+нужно|не\s+требуется|не\s+надо|потом|позже|позднее)[.! ]*',
+            message, re.I,
+        ))
+        status = "not_applicable" if no_section and key in {
+            'facts', 'additional_claims', 'seller_response', 'pretrial',
+            'previous_contact', 'other_participants', 'attachments',
+            'late_reasons', 'term_reasons', 'additional_terms',
+        } else "unknown"
+        result = apply_updates(result, [FieldUpdate(key=key, status=status, evidence=message)], message)
         return await _finish_interview(result, usages)
     if key in specs and specs[key].optional and re.fullmatch(r'\s*(?:нет|не нужно|отсутствуют)[\\.!\s]*', message, re.I):
         result = apply_updates(result, [FieldUpdate(key=key, status='not_applicable', evidence=message)], message)

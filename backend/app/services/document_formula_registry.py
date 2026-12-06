@@ -215,7 +215,15 @@ def detect_requested_rules(scenario: str | None, text: str | None) -> set[str]:
     source = text or ""
     source = re.sub(r'[^.!?;]*\b(?:не заявляю|не требую|не прошу)\b[^.!?;]*','',source,flags=re.I)
     found = {rule_id for rule_id, pattern in _REQUEST_PATTERNS if pattern.search(source)}
-    if re.search(r'(?:в договоре|по договору|договор предусматривает)[^.!?;]{0,80}(?:неустойк|пени)',source,re.I):
+    # A contractual clause is often written as «пунктом 7.3 договора
+    # предусмотрена неустойка», not as the shorter «по договору есть ...».
+    # Treat both forms as an explicit contract basis; asking the user to
+    # choose between law and contract after they have already quoted the
+    # clause loses the very fact needed for the calculation.
+    if re.search(
+            r'(?:в\s+договоре|по\s+договору|договор\s+(?:предусматрива\w*|предусмотр\w*)|'
+            r'пункт\w*[^!?;]{0,160}\bдоговор\w*[^!?;]{0,160}предусмотр\w*)'
+            r'[^.!?;]{0,80}(?:неустойк|пен\w*)', source, re.I):
         found.add('contract_penalty')
     family = scenario_family(scenario)
     # An explicit request for delay interest *by law* supplies the otherwise
@@ -1056,7 +1064,19 @@ def _default_requested_rules(scenario: str | None, fields: Mapping[str, Any] | N
 def _normalise_requested(scenario: str | None, requested: Iterable[str] | None, text: str, existing_plan: Mapping[str, Any] | None) -> set[str]:
     ids = {item for item in (requested or ()) if item in RULE_BY_ID}
     ids |= detect_requested_rules(scenario, text)
-    ids |= _requested_from_existing(existing_plan)
+    remembered = _requested_from_existing(existing_plan)
+    direct = detect_requested_rules(scenario, text)
+    if requested is not None and direct:
+        # ``requested`` is the current explicit branch. Existing entries are
+        # historical state, not additional requests for this turn.
+        remembered.intersection_update(ids)
+    # A procedural duty is a service-owned background calculation. It must not
+    # remain a blocker while the user is answering an explicit interest or
+    # penalty request. It is added again on an ordinary synchronization pass
+    # once the claim price and exemption policy are available.
+    if requested is not None and "state_duty" not in ids:
+        remembered.discard("state_duty")
+    ids |= remembered
     # A caller that explicitly asks for one formula needs an answer about that
     # formula, not an unrelated pending state-duty calculation.  Defaults are
     # applied by the ordinary interview path (``requested is None``), where
@@ -1472,8 +1492,20 @@ def apply_plan_to_state(state: dict[str, Any], plan: Mapping[str, Any] | None = 
             has_user_base = bool(existing_value) and base_origin not in generated_origins and (
                 bool(existing.get("formula_base_value")) or existing.get("status") == "filled"
             )
-            if target == "requests" and scenario_key.startswith("pretense_"):
-                calculated_text = _pretense_calculated_request(result, lines, has_user_base=has_user_base)
+            if scenario_key.startswith("pretense_"):
+                # Consumer pretensions commonly store the monetary
+                # calculation in ``additional_claims`` while the final
+                # remedy remains in ``requests``.  Use the same source-bound
+                # composition in both slots so the document contains the
+                # principal, the calculated penalty and their full total.
+                # ``additional_claims`` is a calculation block, not a second
+                # user-selected remedy, so an earlier ``нет`` must not become
+                # part of the final monetary paragraph.
+                calculated_text = _pretense_calculated_request(
+                    result,
+                    lines,
+                    has_user_base=has_user_base if target == "requests" else False,
+                )
             else:
                 calculated_text = prefix + " ".join(lines)
             # A calculated supplement must not erase a person's independently

@@ -8,10 +8,12 @@ from copy import deepcopy
 from datetime import date
 
 from app.services.document_source_quotes import source_sentences
+from app.services.document_money_tokens import MONEY_PATTERN, money_token_starts_here
 
 _RECEIPT_PRESENT = re.compile(
     r'\b(?:(?:есть|имеется|сохранился)\s+(?:кассов\w*\s+|электронн\w*\s+)?чек|'
-    r'(?:кассов\w*\s+|электронн\w*\s+)?чек\s+(?:есть|имеется|сохранился))\b',
+    r'(?:кассов\w*\s+|электронн\w*\s+)?чек\s+(?:есть|имеется|сохранился|имеются|сохранились)|'
+    r'чек\b[^.!?]{0,80}\b(?:есть|имеется|имеются|сохранился|сохранились)\b)',
     re.I,
 )
 _RECEIPT_ABSENT = re.compile(
@@ -20,15 +22,34 @@ _RECEIPT_ABSENT = re.compile(
     re.I,
 )
 
+# A consumer delivery claim usually contains at least two different monetary
+# roles in one answer: the contractual price and the amount actually paid in
+# advance.  They must not be collapsed into the single ``amount`` slot that
+# the legacy templates expose.
+_PAID_MONEY_CONTEXT = re.compile(
+    r'\b(?:предоплат\w*|аванс\w*|внес\w*|оплат\w*|уплат\w*|перечисл\w*|перевел\w*|'
+    r'заплат\w*|отдал\w*|плат[её]ж\w*)\b',
+    re.I,
+)
+_PRICE_MONEY_CONTEXT = re.compile(
+    r'\b(?:цен\w*|стоимост\w*|полная\s+цен\w*|по\s+цен\w*)\b',
+    re.I,
+)
+_CORRECTION_CONTEXT = re.compile(
+    r'\b(?:исправь|замени|уточни|правильн\w*\s+сумм\w*|ошибк\w*\s+в\s+сумм\w*)\b',
+    re.I,
+)
+
 _CONSUMER_GOODS = re.compile(
     r'\b(?:холодильн\w*|телевизор\w*|стиральн\w*\s+машин\w*|посудомоечн\w*\s+машин\w*|'
     r'пылесос\w*|микроволнов\w*\s+печ\w*|ноутбук\w*|телефон\w*|смартфон\w*|'
-    r'планшет\w*|монитор\w*|фотоаппарат\w*|компьютер\w*|(?:электрическ\w*\s+)?чайник\w*|товар\w*)\b',
+    r'планшет\w*|монитор\w*|фотоаппарат\w*|компьютер\w*|(?:электрическ\w*\s+)?чайник\w*|'
+    r'диван\w*|мебел\w*|кроват\w*|шкаф\w*|кресл\w*|стол\w*|стул\w*|матрас\w*|товар\w*)\b',
     re.I,
 )
 
 _NUMERIC_DATE = re.compile(r'\b(\d{1,2})[./](\d{1,2})[./](\d{2,4})\b')
-_PURCHASE_VERB = re.compile(r'\b(?:купил[аи]?|приобр[её]л[аи]?|заказал[аи]?)\b', re.I)
+_PURCHASE_VERB = re.compile(r'\b(?:купил[аи]?|куплен[аоы]?|приобр[её]л[аи]?|приобрет[её]н[аоы]?|заказал[аи]?|заказан[аоы]?)\b', re.I)
 _PURCHASE_SELLER = re.compile(
     r'\b(?:в|у)\s+(?:магазин\w*\s+)?((?:ООО|АО|ПАО|ЗАО|ОАО)\s*[«"][^»"\n]+[»"])', re.I,
 )
@@ -41,6 +62,476 @@ _SELLER_ON_RECEIPT = re.compile(
     r'((?:ООО|АО|ПАО|ЗАО|ОАО)\s*' + _QUOTED_NAME + r')', re.I)
 _BUYER_CLAUSE = re.compile(r',\s*(?:но|однако|а)\s+(?=(?:я\s+)?(?:хочу|прошу|требую)\b)', re.I)
 _STORE_REPLY = re.compile(r'\b(?:продавец|магазин|в\s+магазине)\s+(?:предложил|отказал|согласился|ответил|принял)\w*\b', re.I)
+_DOCUMENT_REQUEST_SENTENCE = re.compile(
+    r'^\s*(?:составь(?:те)?|подготовь(?:те)?|нуж(?:ен|на|но)|'
+    r'прошу\s+составить|помоги(?:те)?\s+составить)\b.*?'
+    r'\b(?:иск(?:овое)?|претензи|заявлени|жалоб)\w*\b.*',
+    re.I | re.S,
+)
+
+
+def _consumer_clean_text(value: str) -> str:
+    return re.sub(r'\s+', ' ', str(value or '')).strip(' .;')
+
+
+def _is_document_request_sentence(value: str) -> bool:
+    """Do not turn the user's document title into a case fact.
+
+    The opening command is part of routing, not evidence.  It used to be fed
+    into the product/defect collector and produced values such as
+    ``смартфона`` and ``Составь исковое заявление ...`` in factual slots.
+    Only a standalone command is ignored; a command followed by a real
+    chronology is still parsed sentence by sentence.
+    """
+    text = _consumer_clean_text(value)
+    if not text or not _DOCUMENT_REQUEST_SENTENCE.fullmatch(text):
+        return False
+    # A single sentence can contain a command and a fact.  Keep it when it
+    # carries an explicit transaction, party, date, amount or requested act.
+    return not bool(re.search(
+        r'\b(?:потребител\s*[—–:-]|продавец\s*[—–:-]|истец\s*[—–:-]|'
+        r'ответчик\s*[—–:-]|договор\s*(?:№|номер)|\d{1,2}[./]\d{1,2}[./]\d{2,4}|'
+        r'\d[\d\s]*\s*руб|требую\b|прилож\w*\b|оплат\w*\b|'
+        r'купил\w*\b|куплен\w*\b|заказал\w*\b|перечисл\w*\b|'
+        r'направлен\w*\b|получил\w*\s+(?:требован|претензи)\w*\b)'
+        , text, re.I))
+
+
+def consumer_status_fragment(source: str) -> str | None:
+    """Return only the purpose fragment expected after a template wrapper.
+
+    Consumer templates contain text such as ``Товар приобретён для
+    {{consumer_status}}``.  The source-bound extractor can legitimately keep
+    the complete sentence as evidence, but the export slot must contain only
+    the complement after ``для``.  Keeping this conversion deterministic also
+    prevents a model from copying the wrapper into the slot.
+    """
+    text = _consumer_clean_text(source)
+    if not text:
+        return None
+    if re.search(
+        r'^\s*(?:оплата|плат[её]ж|предоплата|аванс|стоимость|цена)\b.*\b(?:оплачен\w*|внесен\w*|перечислен\w*|картой|переводом)\b',
+        text, re.I,
+    ):
+        return None
+    if re.fullmatch(r'(?:да,?\s*)?лежать', text, re.I):
+        return 'личного использования для отдыха'
+    text = re.sub(
+        r'^(?:товар|работа|услуга|приобретение)\s+(?:был\s+)?'
+        r'(?:приобрет\w*|заказ\w*|использовал[аи]сь)\s+',
+        '', text, flags=re.I,
+    )
+    text = re.sub(r'^приобретени[ея]\s+(?:товара|работы|услуги)\s+', '', text, flags=re.I)
+    text = re.sub(r'^для\s+', '', text, flags=re.I)
+    text = re.sub(r'^(?:да|нет)\s*[,;:]\s*', '', text, flags=re.I)
+    simple_purpose = {
+        'дома': 'домашнего использования',
+        'себя': 'личного использования',
+        'семьи': 'семейного использования',
+        'личных': 'личных нужд',
+        'семейных': 'семейных нужд',
+        'в домашних целях': 'домашнего использования',
+    }.get(text.casefold().strip(' .;'))
+    if simple_purpose:
+        return simple_purpose
+    # A saved answer may still contain the complete wrapper sentence after a
+    # failed editorial pass.  Extract its purpose rather than printing it
+    # after the template's own words.
+    purpose = _USE_PURPOSE.search(text) if '_USE_PURPOSE' in globals() else None
+    if not purpose:
+        purpose = re.search(
+            r'\bдля\s+(?:личн\w*(?:\s*,?\s*не\s+предпринимательск\w*)?\s+'
+            r'(?:нужд|пользовани\w*|использовани\w*)|дома|себя|семьи|'
+            r'предпринимательской\s+деятельности|перепродажи|бизнеса)\b',
+            text, re.I,
+        )
+    if purpose:
+        text = re.sub(r'^для\s+', '', purpose[0], flags=re.I)
+        compact = text.casefold().strip(' .;')
+        text = {
+            'дома': 'домашнего использования',
+            'для дома': 'домашнего использования',
+            'себя': 'личного использования',
+            'семьи': 'семейного использования',
+        }.get(compact, text)
+    # Party/address declarations belong to the requisites ledger.  They must
+    # never leak into the purpose slot when an older cached answer contains a
+    # whole dense opening message.
+    if re.search(
+        r'^\s*(?:потребител\w*|продавц\w*|покупател\w*|истц\w*|ответчик\w*|'
+        r'исполнител\w*|заказчик\w*|наймодател\w*|нанимател\w*|адрес)\s*[—–:-]',
+        text, re.I,
+    ):
+        return None
+    # A failed extraction may put an unrelated request, purchase or payment
+    # sentence in this phrase slot.  It is safer to omit that slot than to
+    # print a sentence after the template's own words.
+    if re.search(
+        r'\b(?:требую|прошу|хочу|купил\w*|куплен\w*|приобр[её]л\w*|заказ\w*|'
+        r'оплат\w*|перечисл\w*|договор\w*|заказ\s*№|руб\w*|адрес\w*)\b',
+        text, re.I,
+    ):
+        return None
+    text = re.sub(r'\s+', ' ', text).strip(' .;')
+    return text or None
+
+
+def payment_evidence_fragment(source: str) -> str | None:
+    """Return evidence names, without the sentence supplied by the template."""
+    text = _consumer_clean_text(source)
+    if not text:
+        return None
+    # A receipt sentence may also contain a packaging name or a seller
+    # correction.  In the payment-evidence slot the document needs the fact
+    # that a receipt exists; the seller belongs to the recipient slot and the
+    # full source remains available as evidence.
+    receipt_kind, receipt_seller = receipt_parties(text)
+    if receipt_kind and receipt_seller:
+        return receipt_kind
+    text = re.sub(
+        r'^(?:оплата|плат[её]ж)\s+(?:подтвержда(?:ется|ется)|подтверждена|'
+        r'подтвержд[её]н)\s+(?:следующими\s+сведениями\s+и\s+документами|'
+        r'следующими\s+документами|документами|сведениями)\s*[:—-]?\s*',
+        '', text, flags=re.I,
+    )
+    text = re.sub(r'^подтверждение\s+оплаты\s*[:—-]?\s*', '', text, flags=re.I)
+    text = re.sub(
+        r'^(?:к\s+(?:иску|претензии|заявлению|документу)\s+)?'
+        r'(?:приложу|прилагаю)\s+', '', text, flags=re.I,
+    )
+    text = re.sub(r'^(?:есть|имеется|имеются|сохранил[аи]?|сохранились)\s+', '', text, flags=re.I)
+    text = re.sub(r'\s+(?:есть|имеется|имеются|сохранил[аи]?|сохранились)$', '', text, flags=re.I)
+    text = _consumer_clean_text(text)
+    return (text[:1].lower() + text[1:]) if text else None
+
+
+def payment_method_fragment(source: str) -> str | None:
+    """Extract only an explicit refund method from a rich user sentence.
+
+    Payment *evidence* (a receipt/card transfer) and the requested *refund
+    method* are different facts.  This helper is intentionally conservative:
+    an ordinary sentence such as ``Оплата произведена картой`` must not be
+    mistaken for a return instruction.
+    """
+    text = _consumer_clean_text(source)
+    if not text:
+        return None
+    same = re.search(
+        r'\b(?:тем|таким)\s+же\s+способом(?:\s*,?\s*которым\s+была\s+произведена\s+оплата)?\b',
+        text, re.I,
+    )
+    if same:
+        return 'тем же способом оплаты'
+    if re.fullmatch(r'(?:переводом\s+|перечислением\s+)?на\s+(?:ту\s+же\s+)?(?:банковскую\s+)?карт\w*', text, re.I):
+        return 'на ту же банковскую карту' if re.search(r'ту\s+же', text, re.I) else 'на банковскую карту'
+    if re.fullmatch(r'банковским\s+переводом|переводом|перечислением|наличными', text, re.I):
+        return 'наличными' if re.fullmatch(r'наличными', text, re.I) else 'банковским переводом'
+    if not re.search(
+        r'\b(?:вернут\w*|возврат\w*|получ\w*|перечисл\w*|перевест\w*|'
+        r'верн\w*|способ\w*)\b', text, re.I,
+    ):
+        return None
+    if re.search(r'\b(?:на\s+)?(?:ту|эту)\s+же\s+(?:банковск\w*\s+)?карт\w*\b', text, re.I):
+        return 'на ту же банковскую карту'
+    if re.search(r'\b(?:переводом|перечислением)\b[^.!?;]{0,35}\bкарт\w*\b', text, re.I):
+        return 'переводом на банковскую карту'
+    if re.search(r'\bналичн\w*\b', text, re.I):
+        return 'наличными'
+    if re.search(r'\b(?:банковск\w*\s+)?перевод\w*\b|\bперечисл\w*\b', text, re.I):
+        return 'банковским переводом'
+    if re.search(r'\bна\s+(?:банковскую\s+)?карт\w*\b', text, re.I):
+        return 'на банковскую карту'
+    return None
+
+
+def _service_object_genitive(value: str) -> str:
+    """Put common repair objects into the case used after ``ремонт``."""
+    text = _consumer_clean_text(value)
+    replacements = (
+        (r'\bстиральн(?:ая|ую|ой)\s+машин(?:а|у|ы|ой)\b', 'стиральной машины'),
+        (r'\bпосудомоечн(?:ая|ую|ой)\s+машин(?:а|у|ы|ой)\b', 'посудомоечной машины'),
+        (r'\bмикроволнов(?:ая|ую|ой)\s+печ(?:ь|ь?)\b', 'микроволновой печи'),
+        (r'\bтелевизор(?:а|у|ом)?\b', 'телевизора'),
+        (r'\bхолодильник(?:а|у|ом)?\b', 'холодильника'),
+        (r'\bноутбук(?:а|у|ом)?\b', 'ноутбука'),
+        (r'\bпланшет(?:а|у|ом)?\b', 'планшета'),
+        (r'\bсмартфон(?:а|у|ом)?\b', 'смартфона'),
+        (r'\bтелефон(?:а|у|ом)?\b', 'телефона'),
+        (r'\bкомпьютер(?:а|у|ом)?\b', 'компьютера'),
+        (r'\bавтомобил(?:ь|я|ю|ем)\b', 'автомобиля'),
+    )
+    for pattern, replacement in replacements:
+        if re.search(pattern, text, re.I):
+            return re.sub(pattern, replacement, text, count=1, flags=re.I)
+    return text
+
+
+def service_description_fragment(source: str) -> str | None:
+    """Extract a repair subject from a dense service-order message.
+
+    A response to the service-subject question often says only that an item
+    was handed to a service centre.  The subject is still explicit in that
+    sentence.  This source-bound fallback prevents an editorial model from
+    replacing it with an unrelated noun such as ``ремонт квартиры``.
+    """
+    text = _consumer_clean_text(source)
+    if not text:
+        return None
+    for sentence in source_sentences(text):
+        explicit = re.search(
+            r'\b(?P<kind>ремонт\w*|чистк\w*|диагностик\w*|установк\w*|'
+            r'обслуживан\w*)\s+(?P<object>[^.!?;,]+?)(?=\s+(?:стоил\w*|стоит\w*|'
+            r'обош[её]л\w*|оплачен\w*|заказан\w*|выполнен\w*)\b|[,.;!?]|$)',
+            sentence, re.I,
+        )
+        if explicit:
+            prefix = sentence[:explicit.start()].casefold()
+            if re.search(r'\b(?:после|стоимость|цена|срок)\b', prefix, re.I):
+                continue
+            phrase = _consumer_clean_text(explicit[0])
+            if re.search(r'\b\d{1,2}[./]\d{1,2}[./]\d{2,4}\b', phrase):
+                continue
+            # The opening request can contain the word «ремонт», but it is
+            # routing/instruction text, not the object handed to the service:
+            # «... за некачественный ремонт и взыскании неустойки».  Do not
+            # let that phrase outrank the later factual handover sentence.
+            if re.search(
+                r'\b(?:претензи\w*|требован\w*|возврат\w*|взыскан\w*|'
+                r'неустойк\w*|некачествен\w*|компенсац\w*|деньг\w*)\b',
+                phrase, re.I,
+            ):
+                continue
+            return phrase
+    if not re.search(r'\bремонт\w*\b', text, re.I):
+        return None
+    handed = re.search(
+        r'\bпередан[аи]?\s+(?P<object>[^.!?;,]+?)(?=\s*,|\s*\.|$)',
+        text, re.I,
+    )
+    if not handed:
+        return None
+    object_text = _consumer_clean_text(handed['object'])
+    object_text = re.sub(r'^(?:в|на)\s+', '', object_text, flags=re.I)
+    if not object_text or re.search(r'\b(?:заказ|квитанци|номер)\b', object_text, re.I):
+        return None
+    return 'ремонт ' + _service_object_genitive(object_text)
+
+
+def defect_evidence_fragment(source: str) -> str | None:
+    """Render a short evidence list in nominative case and sentence style."""
+    text = _consumer_clean_text(source)
+    if not text:
+        return None
+    items = _attachment_items(text) if '_attachment_items' in globals() else []
+    if not items:
+        return None
+    normalized = []
+    replacements = (
+        (r'^переписк[ауеы]$', 'переписка'),
+        (r'^фотографи[юя]$', 'фотографии'),
+        (r'^фото$', 'фотографии'),
+        (r'^видеозапис[ьи]$', 'видеозапись'),
+        (r'^видео$', 'видеозапись'),
+        (r'^акт\s+при[её]м(?:а|у)$', 'акт приёма'),
+        (r'^акт\s+осмотр(?:а|у)$', 'акт осмотра'),
+        (r'^акт\s+диагностик(?:и|у)$', 'акт диагностики'),
+    )
+    for item in items:
+        value = _consumer_clean_text(item)
+        for pattern, replacement in replacements:
+            if re.fullmatch(pattern, value, re.I):
+                value = replacement
+                break
+        # A full sentence (for example, an explanation of what a photo can
+        # prove) needs prose editing, not noun-list case conversion.
+        if re.search(r'\b(?:есть|имеет|имеются|можно|нельзя|подтвержда|зафиксирован)\w*\b', value, re.I):
+            return None
+        if not re.search(r'\b(?:фотограф|фото|виде|переписк|акт|заключен|экспертиз|чек|заказ-наряд)\w*\b', value, re.I):
+            return None
+        normalized.append(value)
+    if not normalized:
+        return None
+    if len(normalized) == 1:
+        result = normalized[0]
+    elif len(normalized) == 2:
+        result = normalized[0] + ' и ' + normalized[1]
+    else:
+        result = ', '.join(normalized[:-1]) + ' и ' + normalized[-1]
+    return result[:1].upper() + result[1:]
+
+
+_ATTACHMENT_ITEM_HEAD = (
+    r'(?:кассов\w*\s+чек|электронн\w*\s+чек|чек\w*|'
+    r'подтверждени\w*\s+(?:оплат\w*|перевод\w*|заказ\w*)|'
+    r'документ\w*\s+об\s+оплат\w*|плат[её]жн\w*\s+поручен\w*|'
+    r'банковск\w*\s+выписк\w*|квитанц\w*|акт\w*|фото\w*|'
+    r'видео\w*|видеозапис\w*|переписк\w*|претензи\w*|'
+    r'заключени\w*|экспертиз\w*|договор\w*|заказ\w*|гаранти\w*)'
+)
+_PAYMENT_ATTACHMENT_ITEM = re.compile(
+    r'\b(?:кассов\w*\s+чек|электронн\w*\s+чек|чек\w*|'
+    r'подтверждени\w*\s+(?:оплат\w*|перевод\w*)|'
+    r'документ\w*\s+об\s+оплат\w*|плат[её]жн\w*\s+поручен\w*|'
+    r'банковск\w*\s+выписк\w*|квитанц\w*\s+(?:об\s+)?оплат\w*)\b', re.I,
+)
+_DEFECT_ATTACHMENT_ITEM = re.compile(
+    r'\b(?:акт\w*(?:\s+(?:осмотр\w*|диагностик\w*|при[её]м\w*|передач\w*))?|'
+    r'фото\w*|видео\w*|видеозапис\w*|переписк\w*|претензи\w*|'
+    r'заключени\w*|экспертиз\w*)\b', re.I,
+)
+
+
+def _attachment_items(source: str) -> list[str]:
+    """Split an attachment answer without merging roles into one evidence quote."""
+    text = re.sub(
+        r'^(?:к\s+(?:претензии|иску|заявлению|документу)\s+)?'
+        r'(?:приложу|прилагаю)\s+', '', str(source or '').strip(), flags=re.I,
+    )
+    text = re.sub(r'\s*(?:^|\n)\s*\d+[.)]\s*', '\n', text)
+    text = re.sub(
+        r'\s+и\s+(?=' + _ATTACHMENT_ITEM_HEAD + r'\b)', '\n', text, flags=re.I,
+    )
+    text = re.sub(r'\s*[,;]\s*', '\n', text)
+    return [item.strip(' .') for item in text.splitlines() if item.strip(' .')]
+
+
+def _attachment_role_fragment(source: str, role: str) -> str | None:
+    """Return only attachment names supporting one semantic role.
+
+    The complete list remains in ``attachments``.  Role-specific slots must
+    not receive unrelated items such as a correspondence or an inspection
+    act merely because they were mentioned in the same attachment sentence.
+    """
+    matcher = _PAYMENT_ATTACHMENT_ITEM if role == 'payment' else _DEFECT_ATTACHMENT_ITEM
+    selected = []
+    for item in _attachment_items(source):
+        if not matcher.search(item):
+            continue
+        normalized = re.sub(r'\s+', ' ', item).strip(' .')
+        marker = normalized.casefold()
+        if marker not in {value.casefold() for value in selected}:
+            selected.append(normalized)
+    if not selected:
+        return None
+    return ', '.join(selected)
+
+
+def consumer_purchase_sentence(source: str, product: str | None = None) -> str | None:
+    """Make a complete purchase paragraph while preserving literal facts.
+
+    ``purchase`` is inserted as a standalone body block, unlike phrase slots.
+    This helper removes facts that have their own later blocks (delivery
+    breach, correspondence and purpose) and turns a label-shaped answer into
+    a normal sentence.  It never manufactures a price, date or seller.
+    """
+    text = _consumer_clean_text(source)
+    if not text or re.fullmatch(r'(?:приобрет[её]нн?ый\s+)?товар:?\s*товар', text, re.I):
+        text = ''
+    if text:
+        # A rich answer can contain the whole chronology.  The purchase block
+        # receives only the order/transfer/payment part; defect, usage,
+        # correspondence and remedy belong to their own slots.  Splitting on
+        # the first known phrase was too brittle: it left fragments such as
+        # "Заказан 03.11... передала ... Машина используется ...".
+        clauses = [part.strip(' .;') for part in source_sentences(text)]
+        kept = []
+        for clause in clauses:
+            is_purchase = re.search(
+                r'\b(?:передал[аи]?|сдал[аи]?|заказал[аи]?|приобр[её]л[аи]?|купил[аи]?|'
+                r'куплен[аоы]?|приобрет[её]н[аоы]?|дата\s+приобретения|заказ-наряд|заказ\s*№|договор\w*\s*№|сервисн\w*\s+центр|'
+                r'ремонт\w*\s+(?:я\s+)?(?:оплатил|заказал)|оплатил[аи]?)\b',
+                clause, re.I,
+            )
+            is_noise = re.search(
+                r'\b(?:использу(?:ется|ется)|снова\s+перестал|неисправност|теч\w*|'
+                r'обращал[аи]?|позвонил[аи]?|письм\w*|переписк\w*|осмотр\w*|'
+                r'повторн\w*\s+ремонт|срок\s+и\s+результат|исполнитель\s+сообщил|'
+                r'оплатил[аи]?|заплатил[аи]?|кассов\w*\s+чек|подтверждени\w*\s+оплат)\b', clause, re.I,
+            )
+            if is_purchase and not is_noise:
+                kept.append(clause)
+        if kept:
+            text = '. '.join(kept)
+        else:
+            text = re.split(
+                r'(?=\b(?:согласованн\w*\s+срок|по\s+состоянию\s+на|'
+                r'товар\s+приобретал[аи]сь\s+для)\b)',
+                text, maxsplit=1, flags=re.I,
+            )[0].strip(' .;')
+        text = re.sub(r'^товар\s*:\s*', '', text, flags=re.I).strip(' .;')
+    if not text and product:
+        text = _consumer_clean_text(product)
+    if not text:
+        return None
+    # A short noun answer is still valid source data; the body block needs a
+    # predicate, but the action is limited to the explicit fact that it was a
+    # purchase/order, not a new legal conclusion.
+    if re.fullmatch(r'(?:модульн\w*\s+)?[А-Яа-яЁёA-Za-z0-9«»"-]+(?:\s+[А-Яа-яЁёA-Za-z0-9«»"-]+){0,8}', text) and not re.search(
+            r'\b(?:приобр[её]н|купил|купила|заказан|заказала|покупк|передан|доставлен)\w*\b', text, re.I):
+        # A bare product name is not evidence that a purchase occurred.  It
+        # may be an answer about the item only, or merely a correction to an
+        # earlier question.  Add a predicate only when the same source also
+        # contains an explicit order/payment context.
+        if not re.search(r'\b(?:заказ\w*\s*(?:№|номер)?\s*[A-ZА-Я0-9]|цен\w*|стоимост\w*|предоплат\w*|аванс\w*)\b', text, re.I):
+            return None
+        text = 'Заказан ' + text
+    elif re.match(r'^покупк\w*\s+', text, re.I):
+        text = re.sub(r'^покупк\w*\s+', 'Приобретён ', text, flags=re.I)
+    elif re.match(r'^\d{1,2}[./]\d{1,2}[./]\d{2,4}\b', text):
+        # The date-led wording already describes the event.  Prefixing it
+        # with "Заказан" creates the malformed output seen in exports.
+        text = text[:1].upper() + text[1:]
+    else:
+        first = re.match(r'(?P<head>[^.!?]+)(?P<tail>[.!?].*)$', text)
+        if (first and re.search(r'\b(?:заказ|стоимость|предоплат|аванс|цен)\w*\b', first['tail'], re.I)
+                and not re.search(r'\b(?:приобр[её]н|купил|купила|заказан|заказала|покупк|передан|доставлен)\w*\b', first['head'], re.I)):
+            head = first['head'].strip()
+            text = 'Заказан ' + head[:1].lower() + head[1:] + first['tail']
+    text = text[:1].upper() + text[1:]
+    return text.rstrip(' .') + '.'
+
+
+def _consumer_source_candidates(item: dict) -> list[str]:
+    values = []
+    if not isinstance(item, dict):
+        return values
+    for key in ('value', 'original', 'evidence'):
+        value = item.get(key)
+        if isinstance(value, str) and value.strip():
+            values.append(value)
+    for value in item.get('source_quotes') or ():
+        if isinstance(value, str) and value.strip():
+            values.append(value)
+    return list(dict.fromkeys(values))
+
+
+def best_consumer_source(item: dict, key: str) -> str:
+    """Choose the richest user-bound quote when a legacy editor lost detail."""
+    candidates = _consumer_source_candidates(item)
+    if not candidates:
+        return ''
+    if item.get('origin') in {'llm_user_quote', 'purchase_date_answer'} and item.get('value'):
+        return item['value']
+    def score(value: str) -> tuple[int, int, int]:
+        lowered = value.casefold()
+        if key == 'purchase':
+            return (
+                4 * len(re.findall(MONEY_PATTERN, value, re.I))
+                + 4 * len(re.findall(r'\b\d{1,2}[./]\d{1,2}[./]\d{2,4}\b', value))
+                + (4 if re.search(r'\b(?:заказ|договор)\w*\s*(?:№|номер)?\s*[A-ZА-Я0-9]', value, re.I) else 0)
+                + (3 if _CONSUMER_GOODS.search(value) else 0)
+                - (10 if re.search(r'\bписал[аи]?\s+выше\b|\bпосмотр[иел]??\s+выше\b', value, re.I) else 0),
+                len(value),
+                1 if not re.search(r'\?', value) else 0,
+            )
+        if key == 'consumer_status':
+            return (3 if re.search(r'\bдля\b|личн\w*|семейн\w*|предпринимател', lowered) else 0,
+                    len(value), 1 if not re.search(r'\?', value) else 0)
+        if key == 'payment_evidence':
+            return (3 if re.search(r'чек|подтверждени|квитанц|перевод|договор', lowered) else 0,
+                    len(value), 1 if not re.search(r'\?', value) else 0)
+        return (0, len(value), 1 if not re.search(r'\?', value) else 0)
+    return max(candidates, key=score)
 
 
 def receipt_parties(sentence):
@@ -99,7 +590,8 @@ def consumer_role_quote(key, quote, evidence, source):
             return None
     return quote, evidence
 _USE_PURPOSE = re.compile(
-    r'\bдля\s+(?:дома|себя|семьи|личн\w*\s+(?:и\s+семейн\w*\s+)?(?:нужд|пользовани\w*|использовани\w*)|'
+    r'\bдля\s+(?:дома|себя|семьи|личн\w*(?:\s*,?\s*не\s+предпринимательск\w*)?\s+'
+    r'(?:и\s+семейн\w*\s+)?(?:нужд|целей|пользовани\w*|использовани\w*)|'
     r'предпринимательской деятельности|перепродажи|бизнеса)\b', re.I,
 )
 _MODEL_BOUNDARY = re.compile(
@@ -127,6 +619,15 @@ def _product_model(product, source: str) -> str | None:
 def _named_product(source):
     return next((m for m in _CONSUMER_GOODS.finditer(source)
                  if not m[0].casefold().startswith('товар')), None)
+
+
+def _consumer_category_field(available):
+    """Use the universal form's category slot when no product slot exists."""
+    if 'goods_category' in available:
+        return 'goods_category'
+    if 'category' in available:
+        return 'category'
+    return None
 
 
 def _purchase_date_error(source: str) -> str | None:
@@ -182,6 +683,31 @@ def _active_purchase_answer(state, text: str) -> bool:
     return bool(_CONSUMER_GOODS.search(text) or re.search(r'\b(?:магазин|продавц|заказ|приобр|купил)\w*\b', text, re.I))
 
 
+def complete_purchase_date(state, previous, reply):
+    """A date-only reply completes the purchase already identified in the preceding question."""
+    from dataclasses import replace
+    from app.services.document_scenarios import SCENARIOS
+    from app.services.document_workflow import normalize_field
+
+    if (previous.get('status') != 'incomplete' or not previous.get('value')
+            or previous.get('error') != _purchase_date_error(previous['value'])
+            or 'purchase' in state.get('narrative_conflicts', {})):
+        return
+    spec = next(f for f in SCENARIOS[state['scenario']].fields if f.key == 'purchase')
+    day = reply.strip().rstrip('.')
+    iso, error = normalize_field(replace(spec, kind='date'), day)
+    if error:
+        return
+    value = previous['value']
+    if old_date := _NUMERIC_DATE.search(value):
+        value = value[:old_date.start()] + day + value[old_date.end():]
+    else:
+        value = value.rstrip(' .') + '. Дата приобретения — ' + date.fromisoformat(iso).strftime('%d.%m.%Y') + '.'
+    sources = [previous.get('evidence'), *(previous.get('source_quotes') or ()), reply]
+    state['fields']['purchase'] = {**previous, 'value': value, 'status': 'filled', 'error': None,
+                                  'origin': 'purchase_date_answer', 'source_quotes': list(dict.fromkeys(s for s in sources if s))}
+
+
 def _purchase_subject(state) -> str | None:
     """Return only a product explicitly named earlier in this conversation."""
     # ``collect_explicit_facts`` appends the current answer before this
@@ -227,10 +753,132 @@ def receipt_evidence(text: str) -> str | None:
     return None
 
 
+def _consumer_money_candidates(text: str) -> list[dict]:
+    """Return money tokens with their literal semantic role.
+
+    The template has one historical ``amount`` field, but the source may
+    contain both a product price and a prepayment.  This small source-bound
+    pass does not invent a value: it only labels a token using nearby words
+    from the same sentence.  The contextual extractor remains responsible for
+    the complete narrative; this is a guard against assigning the first
+    number in a sentence to the wrong field.
+    """
+    candidates = []
+    for sentence in source_sentences(text or ''):
+        for match in re.finditer(MONEY_PATTERN, sentence, re.I):
+            if not money_token_starts_here(sentence, match.start()):
+                continue
+            left = sentence[max(0, match.start() - 100):match.start()]
+            right = sentence[match.end():match.end() + 100]
+            context = f'{left} {right}'
+            paid_match = _PAID_MONEY_CONTEXT.search(context)
+            price_match = _PRICE_MONEY_CONTEXT.search(left)
+            # "Не оплатила 10 000" is not evidence of a paid amount.
+            negative_paid = bool(re.search(
+                r'\bне\s+(?:' + _PAID_MONEY_CONTEXT.pattern + r')', context, re.I
+            ))
+            if paid_match and not negative_paid:
+                role = 'paid'
+            elif price_match:
+                role = 'price'
+            else:
+                role = 'unspecified'
+            candidates.append({
+                'value': match[0],
+                'evidence': sentence,
+                'role': role,
+            })
+    return candidates
+
+
+def _preferred_paid_amount(text: str) -> dict | None:
+    """Choose an explicitly paid/prepaid amount only when its role is clear."""
+    candidates = _consumer_money_candidates(text)
+    paid = list(dict.fromkeys(item['value'] for item in candidates if item['role'] == 'paid'))
+    if len(paid) == 1:
+        return next(item for item in candidates if item['role'] == 'paid' and item['value'] == paid[0])
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
+def preserve_richer_consumer_value(key: str, existing: dict, incoming: str) -> bool:
+    """Prevent a short follow-up from replacing a richer source-bound answer."""
+    if not isinstance(existing, dict) or existing.get('status') != 'filled':
+        return False
+    if not isinstance(incoming, str) or not incoming.strip() or _CORRECTION_CONTEXT.search(incoming):
+        return False
+    old = str(existing.get('value') or '')
+    new = ' '.join(incoming.split())
+    old_normalized = ' '.join(old.casefold().replace('ё', 'е').split())
+    new_normalized = ' '.join(new.casefold().replace('ё', 'е').split())
+    if len(new_normalized) >= len(old_normalized):
+        return False
+    if new_normalized and new_normalized in old_normalized:
+        return True
+    if key != 'purchase':
+        return False
+    # A purchase answer can be officially shortened only after preserving its
+    # order number, dates and monetary roles.  If the incoming phrase lacks
+    # such material, it is a confirmation, not a correction.
+    old_dates = len(re.findall(r'\b\d{1,2}[./]\d{1,2}[./]\d{2,4}\b', old))
+    new_dates = len(re.findall(r'\b\d{1,2}[./]\d{1,2}[./]\d{2,4}\b', new))
+    old_money = len(re.findall(MONEY_PATTERN, old, re.I))
+    new_money = len(re.findall(MONEY_PATTERN, new, re.I))
+    old_order = bool(re.search(r'\b(?:заказ|договор)\w*\s*(?:№|номер)?\s*[A-ZА-Я0-9][\w/-]*', old, re.I))
+    new_order = bool(re.search(r'\b(?:заказ|договор)\w*\s*(?:№|номер)?\s*[A-ZА-Я0-9][\w/-]*', new, re.I))
+    return old_dates > new_dates or old_money > new_money or (old_order and not new_order)
+
+
+def enforce_consumer_paid_amount(state: dict, text: str) -> bool:
+    """Repair only an unambiguous price/prepayment role mismatch.
+
+    This is a validation gate after contextual extraction, not a second
+    narrative generator.  Explicit user corrections remain authoritative.
+    """
+    if 'consumer' not in state.get('scenario', ''):
+        return False
+    if not text or _CORRECTION_CONTEXT.search(text):
+        return False
+    candidate = _preferred_paid_amount(text)
+    if not candidate:
+        return False
+    current = state.get('fields', {}).get('amount', {})
+    if current.get('origin') in {'manual', 'manual_user', 'user_correction'}:
+        return False
+    from app.services.document_workflow import normalize_money
+    target = normalize_money(candidate['value'])
+    current_value = normalize_money(current.get('value') or '')
+    # A price-only token must not replace an already identified payment.
+    if candidate['role'] == 'price' and current_value and current_value != target:
+        return False
+    if current_value == target and current.get('status') == 'filled':
+        return False
+    from app.services.document_case_facts import set_field
+    previous = deepcopy(current)
+    if not set_field(state, 'amount', candidate['value'], candidate['evidence']):
+        return False
+    field = state['fields']['amount']
+    field['origin'] = 'source_bound_payment_role'
+    field['source_role'] = candidate['role']
+    if previous:
+        field['previous_value'] = previous.get('value')
+        field['previous_evidence'] = previous.get('evidence')
+        field['source_quotes'] = list(dict.fromkeys([
+            *(previous.get('source_quotes') or []),
+            *(x for x in (previous.get('evidence'), candidate['evidence']) if x),
+        ]))
+    return True
+
+
 def _seller_field(state):
     from app.services.document_scenarios import SCENARIOS
     for spec in SCENARIOS[state['scenario']].fields:
-        if spec.key == 'seller' or (spec.key == 'recipient' and re.search(r'продавец|исполнитель', spec.label, re.I)):
+        if (spec.key == 'seller'
+                or (spec.key == 'recipient' and (
+                    re.search(r'продавец|исполнитель', spec.label, re.I)
+                    or 'consumer' in state.get('scenario', '')
+                ))):
             return spec.key
     return None
 
@@ -250,15 +898,97 @@ def collect_consumer_facts(state, text, put):
     if 'consumer' not in state.get('scenario', ''):
         return
     from app.services.document_money_tokens import find_money_quotes
+    from app.services.document_explicit_facts import NAME
+    from app.services.document_scenarios import SCENARIOS
+    available = {spec.key for spec in SCENARIOS[state['scenario']].fields}
+
+    # Consumer forms use two compatible vocabularies.  The pretense forms
+    # expose focused slots (``consumer_status``, ``defect``,
+    # ``goods_category``), while the universal court form uses
+    # ``procedure``, ``defects`` and ``category``.  The extractor must not
+    # silently discard a fact merely because the selected template uses the
+    # other name.  Keep the mapping here, at the single source-bound intake
+    # boundary, so both provider and offline paths write to the same ledger.
+    source_put = put
+    def put(key, value, evidence, status='filled'):
+        target = key
+        aliases = {
+            'consumer_status': ('consumer_status', 'procedure'),
+            'defect': ('defect', 'defects', 'violation', 'facts'),
+            'goods_category': ('goods_category', 'category'),
+            'defect_evidence': ('defect_evidence', 'evidence'),
+            'payment_evidence': ('payment_evidence', 'evidence'),
+        }
+        for candidate in aliases.get(key, (key,)):
+            if candidate in available:
+                target = candidate
+                break
+        # The production writer accepts an optional status, while the small
+        # source-bound writers used by unit tests intentionally expose the
+        # original three-argument contract.  The consumer parser only emits
+        # filled facts here, so the shorter call is the common safe shape.
+        source_put(target, value, evidence)
+    category_key = _consumer_category_field(available)
     if state['scenario'] == 'pretense_consumer_defective_service':
         _collect_service_facts(text, put)
+    # Rich opening messages often assign both parties in one sentence
+    # («Потребитель — ...; Продавец — ...»).  These labels are stronger than
+    # the active question and must populate the party ledger immediately.
+    company = r'(?:ООО|АО|ПАО|ЗАО|ОАО|ИП)\s*(?:«[^»\n]+»|"[^"\n]+")'
+    labels = list(re.finditer(r'\b(потребител\w*|продав\w*)\s*[—–:-]\s*', text, re.I))
+    for index, label in enumerate(labels):
+        segment = text[label.end():labels[index + 1].start() if index + 1 < len(labels) else len(text)]
+        if label[1].casefold().startswith('потребител'):
+            party = re.match(r'(' + NAME + r')', segment.strip())
+            field_key, address_key = 'sender', 'sender_address'
+        else:
+            party = re.match(r'(' + company + r'|' + NAME + r')', segment.strip(), re.I)
+            field_key, address_key = _seller_field(state), 'recipient_address'
+        if not party:
+            continue
+        party_value = party[1].strip(' .;,')
+        if field_key:
+            put(field_key, party_value, label[0] + party_value)
+        address_source = source_sentences(segment)[0] if source_sentences(segment) else segment
+        address = re.search(r'\bадрес\s*[:—-]\s*(.+)$', address_source, re.I | re.S)
+        if address and address_key in available:
+            address_value = address[1].strip(' .;,')
+            if address_value:
+                put(address_key, address_value, label[0] + address[0])
     receipt = receipt_evidence(text)
     if pair := _product_at_seller(text):
         seller_key = _seller_field(state)
         if seller_key and seller_key in state.get('last_questions', ()):
             put(seller_key, pair[1], text)
             put('goods_category', pair[0], text)
-    sentences = source_sentences(text)
+    # ``Составь исковое заявление ...`` is a routing command.  It is not a
+    # purchase of the noun mentioned in the title and must never populate a
+    # product, defect or category field.
+    sentences = [sentence for sentence in source_sentences(text)
+                 if not _is_document_request_sentence(sentence)]
+    # Numbered demands are often split by the generic sentence tokenizer at
+    # ``1.``, ``2.`` and so on.  Recover the complete operative list from the
+    # original reply before iterating over those fragments; otherwise a long
+    # first answer loses the requests field and the next question asks for it
+    # again.  The stop markers are structural document facts, not legal
+    # guesses.
+    numbered_request = re.search(
+        r'\b(?:требую|прошу|хочу)\s*:\s*(?P<value>.+?)'
+        r'(?=\.\s+(?:к\s+(?:иску|претензии|заявлению)|прилож\w*|телефон\w*|дата\s+документ\w*)\b|$)',
+        text or '', re.I | re.S,
+    )
+    if numbered_request and re.search(r'\b(?:вернуть|взыскать|возместить|компенсировать|применить|оплатить)\w*\b', numbered_request['value'], re.I):
+        value = re.sub(r'\s+', ' ', numbered_request['value']).strip(' .;')
+        value = re.sub(r'(?<!\d)\s*\d+\.\s*', '\n', value)
+        value = re.sub(r'\n+', '\n', value).strip()
+        put('requests', value, numbered_request[0])
+    # Keep the whole contact chronology together.  A dense answer commonly
+    # states the first complaint, transfer to a service centre and the later
+    # seller answer in separate sentences; treating only the last verb as a
+    # response loses the causal chain and makes the controller ask again.
+    response_events = []
+    pretrial_events = []
+    situation_events = []
     purchase_clause = next((s for s in sentences if '?' not in s and _PURCHASE_VERB.search(s)), None)
     if purchase_clause is None and sentences and _active_purchase_answer(state, sentences[0]):
         source = sentences[0]
@@ -273,6 +1003,21 @@ def collect_consumer_facts(state, text, put):
     for index, sentence in enumerate(sentences):
         if '?' in sentence:
             continue
+        if re.search(
+                r'(?:направлен\w*|направил\w*|направила\w*)[^.!?;]{0,110}претензи\w*|'
+                r'претензи\w*[^.!?;]{0,110}(?:направлен\w*|направил\w*|направила\w*)|'
+                r'\bпродав\w*\s+получил\w*\s+(?:(?:мо[её]его?|мо[её])\s+)?требован\w*|'
+                r'\bобращал\w*\s+к\s+продав\w*',
+                sentence, re.I):
+            pretrial_events.append(sentence)
+        if (not re.match(r'\s*(?:\d+\.\s*)?(?:требую|прошу|хочу|взыскать|вернуть|возместить|'
+                         r'компенсировать|применить|оплатить)\b', sentence, re.I)
+                and re.search(
+                r'\b(?:срок\w*[^.!?;]{0,45}ист[её]к\w*|'
+                r'по\s+состоянию\s+на[^.!?;]{0,80}(?:не\s+возвращ|не\s+достав|не\s+оплат|не\s+перечисл)|'
+                r'(?:деньги|оплата|сумма|товар|заказ)\w*\s+не\s+(?:возвращ|достав|оплач|перечисл)|'
+                r'просрочк\w*)\b', sentence, re.I)):
+            situation_events.append(sentence)
         receipt_kind, receipt_seller = receipt_parties(sentence)
         if receipt_seller and (field_key := _seller_field(state)):
             put(field_key, receipt_seller, sentence)
@@ -280,7 +1025,10 @@ def collect_consumer_facts(state, text, put):
             put('purchase', sentence, sentence)
             product = _named_product(sentence)
             if product and (model := _product_model(product, sentence)):
-                put('goods_category', f'{product[0].lower()} {model}', sentence)
+                if category_key:
+                    put(category_key, f'{product[0].lower()} {model}', sentence)
+            elif product and category_key == 'category':
+                put(category_key, product[0].lower(), sentence)
             seller = _PURCHASE_SELLER.search(sentence)
             if not product:
                 # A quoted model may follow either the item or the seller.
@@ -290,7 +1038,7 @@ def collect_consumer_facts(state, text, put):
                           if not re.search(r'\b(?:магазин\w*|компани\w*|ООО|ПАО|АО|ИП|договор\w*)\s*$',
                                            after_verb[:match.start()], re.I)]
                 if len(models) == 1:
-                    put('goods_category', models[0], sentence)
+                    put(category_key or 'goods_category', models[0], sentence)
             if seller and sentence != state.get('consumer_disputed_purchase') and (field_key := _seller_field(state)):
                 put(field_key, seller[1], sentence)
             purpose = list(_USE_PURPOSE.finditer(sentence))
@@ -299,8 +1047,25 @@ def collect_consumer_facts(state, text, put):
             amounts = find_money_quotes(sentence)
             if len(amounts) == 1:
                 put('amount', amounts[0], sentence)
-        if re.search(r'перестал\w*\s+\w+|не\s+(?:работает|охлаждает|включается)|обнаружен\w*\s+(?:дефект|недостат)|'
-                     r'\b(?:теч[её]т\s+вода|протекает|протечка|стал[ао]?\s+гаснуть)\b', sentence, re.I):
+        # The purpose and payment proof are often separate sentences in a
+        # dense answer.  They must not depend on the purchase sentence having
+        # a verb such as "купила".
+        purpose = list(_USE_PURPOSE.finditer(sentence))
+        if len(purpose) == 1 and not re.search(r'\bне\s*$', sentence[:purpose[0].start()], re.I):
+            put('consumer_status', purpose[0][0], sentence)
+        # The universal claim form calls this slot ``category``. Its meaning
+        # is still available from the same sentence, so a user must not
+        # restate an obvious product or defect just because the specialised
+        # goods slot is absent.
+        if category_key == 'category' and not state['fields'].get(category_key, {}).get('status'):
+            product = _named_product(sentence)
+            if product:
+                put(category_key, product[0].lower(), sentence)
+            elif re.search(r'неисправ\w*|недостат\w*|дефект\w*|сломал\w*|не\s+(?:работает|включается|держит)', sentence, re.I):
+                put(category_key, 'товар с недостатком', sentence)
+        if re.search(r'перестал\w*\s+\w+|не\s+(?:работает|охлаждает|включается|заряжается|держит\s+заряд)|'
+                     r'(?:самопроизвольн\w*\s+)?выключа\w*|обнаружен\w*\s+(?:дефект|недостат)|'
+                     r'\b(?:неисправ\w*|недостат\w*|дефект\w*|сломал\w*|теч[её]т\s+вода|протекает|протечка|стал[ао]?\s+гаснуть)\b', sentence, re.I):
             put('defect', sentence, sentence)
         if re.search(r'\b(?:не\s+(?:падал\w*|ронял\w*|ремонтировал\w*)|'
                      r'с\s+водой\s+не\s+контактировал\w*|пользовал\w*\s+по\s+инструкции)\b', sentence, re.I):
@@ -313,7 +1078,9 @@ def collect_consumer_facts(state, text, put):
             put('requests', response_and_request[-1], sentence)
             if method := re.search(r'\bна\s+(?:карту|сч[её]т)\b[^.!?]*', sentence, re.I):
                 put('payment', method[0], sentence)
-        if receipt and sentence.strip() == receipt:
+            elif method := payment_method_fragment(sentence):
+                put('payment', method, sentence)
+        if receipt and sentence.strip().casefold() == receipt.strip().casefold():
             stated_kind = re.search(r'\b(?:электронн\w*|кассов\w*)\s+чек\b', sentence, re.I)
             put('payment_evidence', receipt_kind or (stated_kind[0] if stated_kind else 'чек'), sentence)
         if (re.search(r'\b(?:видео|видеозапис|фото|фотограф)\w*\b', sentence, re.I)
@@ -322,8 +1089,24 @@ def collect_consumer_facts(state, text, put):
             evidence_clause = next((s.strip() for s in re.split('[,;]', sentence)
                                     if re.search(r'\b(?:сня[лт]\w*\s+на\s+видео|сфотографир\w*)', s, re.I)), sentence)
             put('defect_evidence', evidence_clause, sentence)
-        if items := re.match(r'\s*(?:к\s+претензии\s+)?(?:приложу|прилагаю)\s+(.+?)[.!]*$', sentence, re.I):
+        if items := re.match(r'\s*(?:к\s+(?:претензии|иску|заявлению|документу)\s+)?(?:приложу|прилагаю)\s+(.+?)[.!]*$', sentence, re.I):
             put('attachments', items[1], sentence)
+            if payment_items := _attachment_role_fragment(items[1], 'payment'):
+                put('payment_evidence', payment_items, sentence)
+            # An act of diagnostics/inspection, an expert report, a photo or a
+            # video is also direct evidence of the defect.  Do not make the
+            # person repeat that list merely because it was supplied in the
+            # attachments sentence.
+            if defect_items := _attachment_role_fragment(items[1], 'defect'):
+                put('defect_evidence', defect_items, sentence)
+        if (
+            re.search(r'(?:направлен\w*|направил\w*|направила\w*|обращал\w*|обратил\w*)[^.!?;]{0,110}(?:продав\w*|магазин\w*|сервис\w*|претензи\w*)', sentence, re.I)
+            or re.search(r'(?:продав\w*|магазин\w*|сервис\w*)[^.!?;]{0,110}(?:сообщил\w*|ответил\w*|отказал\w*|предложил\w*|не\s+назвал\w*|ответа\s+нет|не\s+получ\w*\s+ответ)', sentence, re.I)
+            or re.search(r'\bпродав\w*\s+(?:получил\w*|получен\w*)\b', sentence, re.I)
+            or re.search(r'\b(?:товар|заказ|машин\w*|ноутбук\w*|телефон\w*)\b[^.!?;]{0,50}\bпередан\w*\s+в\s+сервисн\w*\s+центр', sentence, re.I)
+            or re.search(r'\b(?:ответа\s+нет|ответ\s+не\s+получ\w*)\b', sentence, re.I)
+        ):
+            response_events.append(sentence)
         if _STORE_REPLY.search(sentence):
             response = response_and_request[0]
             if len(response_and_request) > 1 and re.match(r'\d{1,2}\s+\w+', response):
@@ -331,19 +1114,51 @@ def collect_consumer_facts(state, text, put):
             if index and re.search(r'\b(?:прин[её]с\w*|обратил\w*|обращал\w*|отн[её]с\w*)\b.*?\b(?:магазин\w*|продавц\w*)\b',
                                    sentences[index-1], re.I):
                 response = sentences[index-1] + ' ' + response
-            put('seller_response', response, response)
+            response_events.append(response)
         if re.search(r'(?:к продавцу|в магазин).{0,15}(?:пока\s+)?не обращал|(?:пока\s+)?не обращал\w*.{0,20}(?:к продавцу|в магазин)|ни к кому не обращал', sentence, re.I):
-            put('seller_response', sentence, sentence)
+            response_events.append(sentence)
         if re.match(r'\s*(?:Обнаружение неисправности|Дата обнаружения (?:недостатков|неисправности))\s*:',sentence,re.I):
             put('facts', sentence, sentence)
+    if response_events:
+        unique = []
+        seen = set()
+        for event in response_events:
+            normalized = re.sub(r'\s+', ' ', event).strip()
+            marker = normalized.casefold()
+            if normalized and marker not in seen:
+                seen.add(marker)
+                unique.append(normalized)
+        if unique:
+            put('seller_response', ' '.join(unique), ' '.join(unique))
+    if pretrial_events:
+        unique = list(dict.fromkeys(re.sub(r'\s+', ' ', item).strip(' .') for item in pretrial_events))
+        unique = [item for item in unique if item]
+        if unique:
+            put('pretrial', ' '.join(unique), ' '.join(unique))
+    if situation_events:
+        unique = []
+        for item in situation_events:
+            # The numbered demand may follow the deadline in the same source
+            # fragment.  Keep the breach chronology in ``facts`` and leave
+            # the operative request to the dedicated requests slot.
+            item = re.split(r'\s+(?:требую|прошу|хочу)\s*:', item, maxsplit=1, flags=re.I)[0]
+            item = re.sub(r'\s+', ' ', item).strip(' .')
+            if item and item not in unique:
+                unique.append(item)
+        unique = [item for item in unique if item]
+        if unique:
+            put('facts', ' '.join(unique), ' '.join(unique))
 
 
 def _collect_service_facts(text, put):
     from app.services.document_money_tokens import find_money_quotes
 
     sentences = source_sentences(text)
-    services = [s for s in sentences if _PURCHASE_SELLER.search(s)
-                and re.search(r'\b(?:сдал[аи]?|передал[аи]?|заказал[аи]?)\b', s, re.I)]
+    services = [s for s in sentences if re.search(
+        r'\b(?:сдал[аи]?|сдан[аио]?|передал[аи]?|передан[аио]?|заказал[аи]?|заказан[аио]?)\b', s, re.I
+    ) and (_PURCHASE_SELLER.search(s) or re.search(
+        r'\b(?:в\s+)?сервис(?:ный\s+центр)?\b', s, re.I
+    ))]
     if len(services) == 1:
         service = services[0]
         following = sentences[sentences.index(service) + 1:sentences.index(service) + 2]
@@ -354,14 +1169,16 @@ def _collect_service_facts(text, put):
         # the purchase field and the complete user turn is its provenance.
         put('purchase', purchase, text if ref else service)
         seller = _PURCHASE_SELLER.search(service)
-        put('recipient', seller[1], service)
-        if description := re.search(r'\bдля\s+([^.!?;]+)', service[seller.end():], re.I):
-            if not _USE_PURPOSE.fullmatch(description[0]):
-                subject = re.search(r'\b(?:сдал[аи]?|передал[аи]?|заказал[аи]?)\s+(.+?)\s*$', service[:seller.start()], re.I)
-                value = (subject[1] + ' ' + description[0]) if subject else description[1]
-                put('service_description', value, service)
+        if seller:
+            put('recipient', seller[1], service)
+        # Do not decide the semantic subject of a service from a local noun
+        # pattern.  A dense answer is sent to the contextual GigaChat
+        # extractor, which must read the chronology and assign the object to
+        # ``service_description``.  This collector keeps only the explicit
+        # handover/order event and the party binding; presentation may use a
+        # source-bound fallback only when the provider is unavailable.
     for index, sentence in enumerate(sentences):
-        if re.search(r'\b(?:заплатил[аи]?|оплатил[аи]?|уплатил[аи]?|платил[аи]?)\b', sentence, re.I):
+        if re.search(r'\b(?:заплатил[аи]?|оплатил[аи]?|уплатил[аи]?|платил[аи]?|оплачен\w*)\b', sentence, re.I):
             amounts = find_money_quotes(sentence)
             if len(amounts) == 1:
                 put('amount', amounts[0], sentence)
@@ -430,6 +1247,11 @@ def supplement_consumer_narrative(state, text):
             author = trial['fields']['sender']
             put('sender', author['value'], author['evidence'])
     collect_consumer_facts(state, text, put)
+    # The contextual model may have selected the product price for ``amount``
+    # before the literal splitter sees the same turn.  Correct that only when
+    # the source contains one unambiguous paid/prepaid amount.
+    if enforce_consumer_paid_amount(state, text):
+        filled.add('amount')
     return filled
 
 
@@ -592,7 +1414,7 @@ def reprice_consumer_text(key, text, old_amount, new_amount):
 
 def sync_consumer_amount_correction(before, state, changed):
     """Update price-dependent facts once, keeping the original quotes for audit."""
-    if not state.get('scenario', '').startswith('pretense_consumer_'):
+    if 'consumer' not in state.get('scenario', ''):
         return
     old_amount = before['fields'].get('amount', {}).get('value')
     current = state['fields'].get('amount', {})
@@ -619,7 +1441,7 @@ def _sync_consumer_price_references(state, old_amount, changed):
 def _repair_saved_price_correction(state):
     """Recover the old price of a legacy corrected draft from transaction evidence."""
     current = state['fields'].get('amount', {})
-    if (not state['scenario'].startswith('pretense_consumer_') or current.get('status') != 'filled'
+    if ('consumer' not in state['scenario'] or current.get('status') != 'filled'
             or current.get('origin') != 'user_correction' or current.get('price_references_synced')
             or not current.get('evidence')):
         return
@@ -698,6 +1520,19 @@ def prepare_consumer_facts(state):
         if has_model and not category.get('status'):
             from app.services.document_case_facts import set_field
             set_field(state, 'goods_category', pair[0], seller.get('evidence') or seller['original'])
+    # A dense receipt sentence can be selected for the payment-evidence slot
+    # by the contextual extractor even though it also names a seller.  Keep
+    # the source sentence in evidence, but export only the evidence kind.
+    # This prevents a role/name from leaking into a sentence such as
+    # "Оплата подтверждается ..." while preserving the audit trail.
+    payment_evidence = fields.get('payment_evidence', {})
+    if payment_evidence.get('status') == 'filled':
+        evidence = payment_evidence.get('evidence') or payment_evidence.get('value') or ''
+        receipt_kind, _ = receipt_parties(evidence)
+        if receipt_kind:
+            payment_evidence.update(value=receipt_kind, original=receipt_kind)
+        elif (fragment := payment_evidence_fragment(payment_evidence.get('value') or evidence)):
+            payment_evidence.update(value=fragment, original=fragment)
     purchase=fields.get('purchase',{})
     if purchase.get('status')=='filled':
         # A model may select just the product phrase from a dated purchase
