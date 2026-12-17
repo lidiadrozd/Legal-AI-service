@@ -1,4 +1,5 @@
 from __future__ import annotations
+from typing import Literal
 
 from datetime import datetime, timedelta, timezone
 
@@ -7,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.types import Date
 
 from app.core.config import settings
-from app.models.chat import ChatSession, Message
+from app.models.chat import ChatSession, Message, MessageFeedback
 from app.models.llm_usage import LlmUsageEvent
 from app.models.user import User
 from app.schemas.admin import (
@@ -17,6 +18,7 @@ from app.schemas.admin import (
     DailyStatPoint,
     DashboardStats,
     UserCogsRow,
+    AdminFeedbackItem,
 )
 from app.schemas.user import user_to_public
 
@@ -26,8 +28,12 @@ def _utc_now() -> datetime:
 
 
 async def _avg_rating(db: AsyncSession) -> float:
+    effective_rating = func.coalesce(MessageFeedback.rating, Message.rating)
     result = await db.execute(
-        select(func.avg(case((Message.rating == "up", 1.0), else_=0.0))).where(Message.rating.is_not(None))
+        select(func.avg(case((effective_rating == "up", 1.0), else_=0.0)))
+        .select_from(Message)
+        .outerjoin(MessageFeedback, MessageFeedback.message_id == Message.id)
+        .where(effective_rating.is_not(None))
     )
     value = result.scalar_one_or_none()
     return float(value or 0.0)
@@ -201,3 +207,43 @@ async def get_cogs_summary(db: AsyncSession) -> CogsSummaryResponse:
         price_per_1k_tokens=settings.GIGACHAT_PRICE_PER_1K_TOKENS,
         users=user_rows,
     )
+
+def _message_preview(content: str, limit: int = 160) -> str:
+    collapsed = " ".join((content or "").split())
+    if len(collapsed) <= limit:
+        return collapsed
+    return collapsed[: limit - 1].rstrip() + "…"
+
+
+async def get_admin_feedback(
+    db: AsyncSession,
+    *,
+    rating: Literal["up", "down"] | None = None,
+) -> list[AdminFeedbackItem]:
+    stmt = (
+        select(MessageFeedback, Message.content, User.email)
+        .join(Message, Message.id == MessageFeedback.message_id)
+        .join(User, User.id == MessageFeedback.user_id)
+        .order_by(MessageFeedback.created_at.desc(), MessageFeedback.id.desc())
+    )
+    if rating in {"up", "down"}:
+        stmt = stmt.where(MessageFeedback.rating == rating)
+
+    rows = (await db.execute(stmt)).all()
+    items: list[AdminFeedbackItem] = []
+    for feedback, message_content, user_email in rows:
+        created_at = feedback.created_at.isoformat() if feedback.created_at else ""
+        items.append(
+            AdminFeedbackItem(
+                id=str(feedback.id),
+                message_id=str(feedback.message_id),
+                message_preview=_message_preview(message_content),
+                chat_id=str(feedback.chat_id),
+                user_id=str(feedback.user_id),
+                user_email=user_email,
+                rating=feedback.rating,
+                created_at=created_at,
+                comment=feedback.comment,
+            )
+        )
+    return items

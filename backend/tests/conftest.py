@@ -40,7 +40,7 @@ from app.api.documents import router as documents_router
 from app.api.notifications import router as notifications_router
 from app.db.base_class import Base
 from app.db.session import get_db
-from app.models.chat import ChatSession, Message
+from app.models.chat import ChatSession, Message, MessageFeedback
 from app.models.court_filing import CourtFiling, CourtFilingDocument
 from app.models.document import Document
 from app.models.notification import Notification
@@ -74,6 +74,7 @@ async def db_session() -> AsyncGenerator[AsyncSession, None]:
                     User.__table__,
                     ChatSession.__table__,
                     Message.__table__,
+                    MessageFeedback.__table__,
                     CourtFiling.__table__,
                     CourtFilingDocument.__table__,
                     Notification.__table__,
