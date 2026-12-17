@@ -1,5 +1,5 @@
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from typing import List, Literal, Optional
 from datetime import datetime
 
@@ -68,6 +68,7 @@ class FeedbackCreate(BaseModel):
     """Оценка сообщения"""
     message_id: int
     rating: Literal["up", "down"]
+    comment: Optional[str] = Field(default=None, max_length=2000)
 
 # ========================================
 # ЭКСПОРТ (без конфликтов с моделями)

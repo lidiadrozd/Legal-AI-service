@@ -34,6 +34,8 @@ async def lifespan(app: FastAPI):
             await conn.run_sync(Base.metadata.create_all)
             from app.db.document_workflow_schema import ensure_document_workflow_column
             await conn.run_sync(ensure_document_workflow_column)
+            from app.db.feedback_schema import ensure_message_feedback_table_and_backfill
+            await conn.run_sync(ensure_message_feedback_table_and_backfill)
         print("✅ База данных инициализирована АСИНХРОННО!")
     except Exception:
         logger.exception("Ошибка БД при создании таблиц")

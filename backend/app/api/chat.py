@@ -15,7 +15,7 @@ from pydantic import BaseModel
 
 # ✅ ИСПРАВЛЕННЫЕ ИМПОРТЫ (без конфликтов имен)
 from app.db.session import get_db
-from app.models.chat import ChatSession, Message
+from app.models.chat import ChatSession, Message, MessageFeedback
 from app.models.law_changes import LawChange
 from app.models.user import User
 from app.services.law_topic_service import get_relevant_law_changes_for_user, sync_user_interests_from_message
@@ -519,7 +519,7 @@ async def submit_feedback(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Оценка ответа ИИ (JSON: message_id, rating)."""
+    """Оценка ответа ИИ (JSON: message_id, rating, optional comment)."""
     result = await db.execute(
         select(Message)
         .join(ChatSession, Message.chat_id == ChatSession.id)
@@ -533,9 +533,31 @@ async def submit_feedback(
     if not message:
         raise HTTPException(status_code=404, detail="Message not found")
 
+    existing_result = await db.execute(
+        select(MessageFeedback).where(MessageFeedback.message_id == message.id)
+    )
+    feedback = existing_result.scalar_one_or_none()
+
+    if feedback is None:
+        feedback = MessageFeedback(
+            message_id=message.id,
+            chat_id=message.chat_id,
+            user_id=current_user.id,
+            rating=payload.rating,
+            comment=payload.comment,
+        )
+        db.add(feedback)
+    else:
+        feedback.rating = payload.rating
+        if payload.comment is not None:
+            feedback.comment = payload.comment
+        feedback.updated_at = datetime.now(timezone.utc)
+        db.add(feedback)
+
     message.rating = payload.rating
     db.add(message)
     await db.commit()
 
     return {"message": f"Feedback '{payload.rating}' submitted successfully"}
+
 

@@ -1,3 +1,4 @@
+from typing import Literal
 from pydantic import BaseModel, Field
 
 
@@ -57,3 +58,15 @@ class CogsSummaryResponse(BaseModel):
     cache_hits: int
     price_per_1k_tokens: float = Field(description="Тариф COGS за 1000 токенов, ₽")
     users: list[UserCogsRow]
+
+class AdminFeedbackItem(BaseModel):
+    id: str
+    message_id: str
+    message_preview: str
+    chat_id: str
+    user_id: str
+    user_email: str
+    rating: Literal["up", "down"]
+    created_at: str
+    comment: str | None = None
+

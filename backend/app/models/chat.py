@@ -58,4 +58,57 @@ class Message(Base):
         back_populates="messages"
     )
 
-__all__ = ["ChatSession", "Message"]
+    chat_session: Mapped["ChatSession"] = relationship(
+        "ChatSession",
+        back_populates="messages"
+    )
+    feedback: Mapped[Optional["MessageFeedback"]] = relationship(
+        "MessageFeedback",
+        back_populates="message",
+        uselist=False,
+        cascade="all, delete-orphan",
+    )
+
+class MessageFeedback(Base):
+    """
+    Отзывы пользователей (👍 / 👎) на ответы ИИ-юриста
+    """
+    __tablename__ = "message_feedback"
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+    message_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("messages.id", ondelete="CASCADE"),
+        unique=True,
+        index=True,
+        nullable=False,
+    )
+    chat_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("chat_sessions.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    user_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    rating: Mapped[str] = mapped_column(String(10), index=True, nullable=False)
+    comment: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[DateTime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[Optional[DateTime]] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    message: Mapped["Message"] = relationship(
+        "Message",
+        back_populates="feedback",
+    )
+
+__all__ = ["ChatSession", "Message", "MessageFeedback"]
